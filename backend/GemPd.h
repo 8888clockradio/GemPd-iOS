@@ -8,7 +8,7 @@ extern "C" {
 /// and after adding Gem's abstractions folder to the search path.
 void Gem_setup(void);
 /// The view that [gemwin] fills when a patch sends it "create". Main thread; the view is not retained.
-void gemglk_setHostView(UIView *view);
+void gemmetal_setHostView(UIView *view);
 #ifdef __cplusplus
 }
 #endif

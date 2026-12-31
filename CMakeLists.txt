@@ -30,14 +30,14 @@ set(PKGVERSION_MAJOR 0)
 set(PKGVERSION_MINOR 94)
 set(PKGVERSION_BUGFIX 0)
 set(PKGVERSION_CODENAME ios)
-set(GEM_DEFAULT_WINDOW gemglkwindow)
+set(GEM_DEFAULT_WINDOW gemmetalwindow)
 configure_file(gem/src/version.h.in ${GEN}/version_current.h @ONLY)
 configure_file(gem/Gem-meta.pd.in ${GEN}/pd/Gem-meta.pd @ONLY)
 configure_file(gem/abstractions/gemdefaultwindow.pd.in ${GEN}/pd/gemdefaultwindow.pd @ONLY)
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS backend/gen_gl.py backend/MetalGL.h)
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
-execute_process(COMMAND xcrun --sdk iphoneos --show-sdk-path OUTPUT_VARIABLE IOS_SDK OUTPUT_STRIP_TRAILING_WHITESPACE COMMAND_ERROR_IS_FATAL ANY)
 execute_process(COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/backend/gen_gl.py ${CMAKE_CURRENT_SOURCE_DIR}/gem/src/Gem/glew.h
-  ${IOS_SDK}/System/Library/Frameworks/OpenGLES.framework/Headers/ES3/gl.h ${GEN} COMMAND_ERROR_IS_FATAL ANY)
+  ${CMAKE_CURRENT_SOURCE_DIR}/backend/MetalGL.h ${GEN} COMMAND_ERROR_IS_FATAL ANY)
 
 file(GLOB GEM_SRC gem/src/*/*.cpp gem/src/Particles/papi/*.cpp gem/src/Version.cpp gem/plugins/OBJ/*.cpp
   gem/plugins/imageIO/*.mm gem/plugins/filmAVF/*.m* gem/plugins/videoAVF/*.mm backend/*.cpp backend/*.mm)
@@ -48,14 +48,14 @@ list(FILTER GEM_SRC EXCLUDE REGEX "pix_share_|PBuffer|pix_vpaint|vertex_model")
 add_library(gem STATIC ${GEM_SRC} ${GEN}/gemgl_stubs.c)
 target_include_directories(gem PRIVATE backend gem/src ${GEN})
 target_include_directories(gem PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/backend>)
-target_compile_definitions(gem PRIVATE HAVE_CONFIG_H GEM_INTERNAL HAVE_VERSION_H GLES_SILENCE_DEPRECATION PD)
+target_compile_definitions(gem PRIVATE HAVE_CONFIG_H GEM_INTERNAL HAVE_VERSION_H PD)
 target_compile_options(gem PRIVATE -w)
-target_link_libraries(gem PUBLIC pd "-framework GLKit" "-framework OpenGLES" "-framework UIKit" "-framework CoreText"
+target_link_libraries(gem PUBLIC pd "-framework Metal" "-framework MetalKit" "-framework UIKit" "-framework CoreText"
   "-framework CoreGraphics" "-framework ImageIO" "-framework CoreMedia" "-framework CoreVideo" "-framework Accelerate"
   "-framework MobileCoreServices" "-framework QuartzCore")
 foreach(f ${GEM_SRC})
   if(f MATCHES "/backend/.*\\.mm$")
-    set_source_files_properties(${f} PROPERTIES COMPILE_OPTIONS -fobjc-arc)
+    set_source_files_properties(${f} PROPERTIES COMPILE_OPTIONS "-fobjc-arc;-std=gnu++17")
   endif()
 endforeach()
 

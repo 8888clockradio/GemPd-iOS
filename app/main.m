@@ -24,7 +24,7 @@
   [PdBase setDelegate:self];
   [PdBase addToSearchPath:NSBundle.mainBundle.resourcePath];
   Gem_setup();
-  gemglk_setHostView(self.window.rootViewController.view);
+  gemmetal_setHostView(self.window.rootViewController.view);
 
   // "-patch name" on the command line opens another patch from the bundle or Documents
   NSString *name = [NSUserDefaults.standardUserDefaults stringForKey:@"patch"] ?: @"demo.pd";

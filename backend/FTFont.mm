@@ -2,7 +2,7 @@
 #import <Foundation/Foundation.h>
 #include "FTFont.h"
 #include "Gem/GemGL.h"
-#include "GemGLES.h"
+#include "GemGL.h"
 #include <cmath>
 #include <vector>
 

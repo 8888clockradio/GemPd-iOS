@@ -1,15 +1,11 @@
-// The part of desktop OpenGL 1.x that Gem draws with, on top of OpenGL ES 3 and GLKit:
-// GLKBaseEffect does transform/lighting/texturing/fog, this file feeds it.
-// All calls happen with Pd locked and the one EAGLContext current (see gemglkwindow.mm).
+// The part of desktop OpenGL 1.x that Gem draws with. This file keeps the fixed-function state (matrices, lights,
+// display lists, glBegin/glEnd, evaluators...) and turns it into draws; MetalGL.mm does everything else.
+// All calls happen with Pd locked.
 //
-// Not covered, because GLKBaseEffect has no equivalent: alpha test, clip planes, texgen, more than
-// 3 lights or 2 texture units, GL_ADD/GL_BLEND/GL_COMBINE texture environments (treated as modulate).
-#import <GLKit/GLKit.h>
-#import <OpenGLES/ES3/gl.h>
-#import <OpenGLES/ES3/glext.h>
+// Not covered: clip planes, texgen, more than 2 texture units, GL_BLEND/GL_COMBINE texture environments (treated as modulate).
 #import <Accelerate/Accelerate.h>
-#include "gemgl_const.h"
-#include "GemGLES.h"
+#include "MetalGL.h"
+#include "GemGL.h"
 #include <algorithm>
 #include <array>
 #include <functional>
@@ -18,19 +14,18 @@
 #include <string>
 #include <vector>
 
+#undef GL_TEXTURE_RECTANGLE
 #define GL_TEXTURE_RECTANGLE 0x84F5
-typedef double GLdouble;
-typedef double GLclampd;
 
 namespace
 {
-enum { UNITS = 2, LIGHTS = 3, STACK = 32 };
+enum { UNITS = 2, LIGHTS = 8, STACK = 32 };
 
 struct Vertex {
-  GLKVector4 pos;
-  GLKVector3 normal;
-  GLKVector4 color;
-  GLKVector4 tex[UNITS];
+  Vec4 pos;
+  Vec3 normal;
+  Vec4 color;
+  Vec4 tex[UNITS];
 };
 struct Array {
   bool on = false;
@@ -39,13 +34,6 @@ struct Array {
   GLsizei stride = 0;
   const void *ptr = nullptr;
   GLuint vbo = 0;
-};
-struct Light {
-  bool on = false;
-  GLKVector4 ambient = {{0, 0, 0, 1}}, diffuse, specular;
-  GLKVector4 position = {{0, 0, 1, 0}}; // eye space, like GL keeps it
-  GLKVector3 spotDirection = {{0, 0, -1}};
-  GLfloat spotExponent = 0, spotCutoff = 180, constant = 1, linear = 0, quadratic = 0;
 };
 struct Map {
   int dim = 0, uorder = 0, vorder = 0;
@@ -56,23 +44,22 @@ struct Map {
 struct Attrib {
   Vertex cur;
   bool lighting = false, colorMaterial = false, normalize = false, fog = false, autoNormal = false;
-  bool twoSided = false;
-  GLKVector4 modelAmbient = {{.2f, .2f, .2f, 1}};
-  Light light[LIGHTS];
-  GLKVector4 matAmbient = {{.2f, .2f, .2f, 1}}, matDiffuse = {{.8f, .8f, .8f, 1}};
-  GLKVector4 matSpecular = {{0, 0, 0, 1}}, matEmission = {{0, 0, 0, 1}};
-  GLfloat shininess = 0;
+  bool twoSided = false, alphaTest = false;
+  GLenum alphaFunc = GL_ALWAYS;
+  GLfloat alphaRef = 0;
+  Vec4 modelAmbient = {{.2f, .2f, .2f, 1}};
+  GemLight light[LIGHTS];
+  GemMaterial mat;
   GLenum fogMode = GL_EXP;
-  GLKVector4 fogColor = {{0, 0, 0, 0}};
-  GLfloat fogDensity = 1, fogStart = 0, fogEnd = 1;
+  GemFog fogP;
   bool texOn[UNITS] = {};
   GLuint texName[UNITS] = {};
   GLenum env[UNITS] = {GL_MODULATE, GL_MODULATE};
   GLenum polygonMode = GL_FILL, matrixMode = GL_MODELVIEW;
   GLfloat pointSize = 1;
-  GLKVector4 raster = {{0, 0, 0, 1}}; // window coordinates
+  Vec4 raster = {{0, 0, 0, 1}}; // window coordinates
   bool rasterValid = true;
-  GLKVector4 rasterColor = {{1, 1, 1, 1}};
+  Vec4 rasterColor = {{1, 1, 1, 1}};
   GLfloat zoomX = 1, zoomY = 1;
 };
 struct Saved {
@@ -83,12 +70,8 @@ struct Saved {
   GLboolean depthMask, colorMask[4];
   GLfloat clear[4], lineWidth;
 };
-struct Program {
-  GLint mvp, mv, proj, normal, texMatrix, pointSize;
-};
-
 struct State : Attrib {
-  std::vector<GLKMatrix4> mv, proj, texM[UNITS], color;
+  std::vector<Mat4> mv, proj, texM[UNITS], color;
   int unit = 0, clientUnit = 0;
   bool inBegin = false;
   GLenum mode = 0;
@@ -103,29 +86,26 @@ struct State : Attrib {
   int grid1 = 1, gridU = 1, gridV = 1;
   float g1a = 0, g1b = 1, gu1 = 0, gu2 = 1, gv1 = 0, gv2 = 1;
   GLint unpackRow = 0, unpackAlign = 4, packAlign = 4;
-  GLuint defaultFBO = 0, program = 0;
-  std::map<GLuint, Program> programs;
-  GLKBaseEffect *effect = nil, *blit = nil;
   GLenum error = GL_NO_ERROR;
 
   State()
   {
-    cur.pos = GLKVector4Make(0, 0, 0, 1);
-    cur.normal = GLKVector3Make(0, 0, 1);
-    cur.color = GLKVector4Make(1, 1, 1, 1);
+    cur.pos = Vec4Make(0, 0, 0, 1);
+    cur.normal = Vec3Make(0, 0, 1);
+    cur.color = Vec4Make(1, 1, 1, 1);
     for(auto &t : cur.tex) {
-      t = GLKVector4Make(0, 0, 0, 1);
+      t = Vec4Make(0, 0, 0, 1);
     }
     for(int i = 0; i < LIGHTS; i++) {
       float v = i ? 0.f : 1.f;
-      light[i].diffuse = light[i].specular = GLKVector4Make(v, v, v, 1);
+      light[i].diffuse = light[i].specular = Vec4Make(v, v, v, 1);
     }
-    mv = proj = color = {GLKMatrix4Identity};
+    mv = proj = color = {Mat4Identity};
     for(auto &t : texM) {
-      t = {GLKMatrix4Identity};
+      t = {Mat4Identity};
     }
   }
-  std::vector<GLKMatrix4> &stack()
+  std::vector<Mat4> &stack()
   {
     switch(matrixMode) {
     case GL_PROJECTION: return proj;
@@ -147,104 +127,70 @@ bool record(std::function<void()> f)
   return G->recOnly;
 }
 
-GLKVector4 vec4(const GLfloat *v)
+Vec4 vec4(const GLfloat *v)
 {
-  return GLKVector4Make(v[0], v[1], v[2], v[3]);
+  return Vec4Make(v[0], v[1], v[2], v[3]);
 }
-bool identity(const GLKMatrix4 &m)
+bool identity(const Mat4 &m)
 {
-  return !memcmp(m.m, GLKMatrix4Identity.m, sizeof(m.m));
+  return !memcmp(m.m, Mat4Identity.m, sizeof(m.m));
 }
 
 /* ------------------------------------------------ drawing ---- */
 
-void attribPointer(GLuint idx, const Array &a, GLKVector4 fallback)
+void attribPointer(GLuint idx, const Array &a, Vec4 fallback)
 {
   if(a.on) {
-    glBindBuffer(GL_ARRAY_BUFFER, a.vbo);
-    glEnableVertexAttribArray(idx);
-    GLboolean norm = a.type != GL_FLOAT && (idx == GLKVertexAttribColor || idx == GLKVertexAttribNormal);
-    glVertexAttribPointer(idx, a.size, a.type, norm, a.stride, a.ptr);
+    mglBindBuffer(GL_ARRAY_BUFFER, a.vbo);
+    mglEnableVertexAttribArray(idx);
+    GLboolean norm = a.type != GL_FLOAT && (idx == ATTR_COLOR || idx == ATTR_NORMAL);
+    mglVertexAttribPointer(idx, a.size, a.type, norm, a.stride, a.ptr);
   } else {
-    glDisableVertexAttribArray(idx);
-    glVertexAttrib4fv(idx, fallback.v);
+    mglDisableVertexAttribArray(idx);
+    mglVertexAttrib4fv(idx, fallback.v);
   }
 }
 
-GLKTextureEnvMode envMode(GLenum e)
+GLint program()
 {
-  return e == GL_REPLACE ? GLKTextureEnvModeReplace : e == GL_DECAL ? GLKTextureEnvModeDecal : GLKTextureEnvModeModulate;
+  GLint p;
+  mglGetIntegerv(GL_CURRENT_PROGRAM, &p);
+  return p;
 }
 
-void prepare()
+// the state as shaders see it
+GemState fixedState()
 {
-  const GLKMatrix4 &mv = G->mv.back(), &proj = G->proj.back();
-  if(G->program) {
-    glUseProgram(G->program);
-    const Program &p = G->programs[G->program];
-    GLKMatrix4 mvp = GLKMatrix4Multiply(proj, mv);
-    GLKMatrix3 n = GLKMatrix3InvertAndTranspose(GLKMatrix4GetMatrix3(mv), nullptr);
-    glUniformMatrix4fv(p.mvp, 1, GL_FALSE, mvp.m); // location -1 is silently ignored
-    glUniformMatrix4fv(p.mv, 1, GL_FALSE, mv.m);
-    glUniformMatrix4fv(p.proj, 1, GL_FALSE, proj.m);
-    glUniformMatrix3fv(p.normal, 1, GL_FALSE, n.m);
-    GLKMatrix4 t[UNITS];
-    for(int i = 0; i < UNITS; i++) {
-      t[i] = G->texM[i].back();
-    }
-    glUniformMatrix4fv(p.texMatrix, UNITS, GL_FALSE, t[0].m);
-    glUniform1f(p.pointSize, G->pointSize);
-    return;
-  }
-
-  if(!G->effect) {
-    G->effect = [[GLKBaseEffect alloc] init];
-  }
-  GLKBaseEffect *e = G->effect;
-  e.transform.projectionMatrix = proj;
-  e.useConstantColor = GL_FALSE;
-  e.colorMaterialEnabled = G->colorMaterial;
-  e.lightModelTwoSided = G->twoSided;
-  e.lightModelAmbientColor = G->modelAmbient;
-  NSArray<GLKEffectPropertyLight *> *lights = @[ e.light0, e.light1, e.light2 ];
+  GemState f = {};
+  f.mv = G->mv.back();
+  f.proj = G->proj.back();
+  f.mvp = Mat4Multiply(f.proj, f.mv);
+  f.normal = Mat4Normal(f.mv);
+  f.lighting = G->lighting;
+  f.colorMaterial = G->colorMaterial;
+  f.twoSided = G->twoSided;
+  f.modelAmbient = G->modelAmbient;
+  f.material = G->mat;
   for(int i = 0; i < LIGHTS; i++) {
-    const Light &l = G->light[i];
-    GLKEffectPropertyLight *k = lights[i];
-    k.enabled = G->lighting && l.on;
-    if(!k.enabled) {
-      continue;
-    }
-    k.transform.modelviewMatrix = GLKMatrix4Identity; // position is already in eye space
-    k.position = l.position;
-    k.ambientColor = l.ambient;
-    k.diffuseColor = l.diffuse;
-    k.specularColor = l.specular;
-    k.spotDirection = l.spotDirection;
-    k.spotExponent = l.spotExponent;
-    k.spotCutoff = l.spotCutoff;
-    k.constantAttenuation = l.constant;
-    k.linearAttenuation = l.linear;
-    k.quadraticAttenuation = l.quadratic;
+    GemLight &l = f.light[i] = G->light[i];
+    l.spotCosCutoff = cosf(l.spotCutoff * float(M_PI) / 180);
+    Vec3 h = Vec3Normalize({{l.position.x, l.position.y, l.position.z}});
+    h = Vec3Normalize({{h.x, h.y, h.z + 1}});
+    l.halfVector = Vec4Make(h.x, h.y, h.z, 0);
   }
-  e.transform.modelviewMatrix = mv;
-  e.material.ambientColor = G->matAmbient;
-  e.material.diffuseColor = G->matDiffuse;
-  e.material.specularColor = G->matSpecular;
-  e.material.emissiveColor = G->matEmission;
-  e.material.shininess = G->shininess;
-  NSArray<GLKEffectPropertyTexture *> *tex = @[ e.texture2d0, e.texture2d1 ];
   for(int i = 0; i < UNITS; i++) {
-    tex[i].enabled = G->texOn[i] && G->texName[i];
-    tex[i].name = G->texName[i];
-    tex[i].envMode = envMode(G->env[i]);
+    const GLenum e = G->env[i];
+    f.texM[i] = G->texM[i].back();
+    f.tex[i] = G->texOn[i] && mtlTexReady(i);
+    f.env[i] = e == GL_REPLACE ? 1 : e == GL_DECAL ? 2 : e == GL_ADD ? 3 : 0;
   }
-  e.fog.enabled = G->fog;
-  e.fog.mode = G->fogMode == GL_LINEAR ? GLKFogModeLinear : G->fogMode == GL_EXP2 ? GLKFogModeExp2 : GLKFogModeExp;
-  e.fog.color = G->fogColor;
-  e.fog.density = G->fogDensity;
-  e.fog.start = G->fogStart;
-  e.fog.end = G->fogEnd;
-  [e prepareToDraw];
+  f.fog = G->fogP;
+  f.fog.scale = f.fog.end != f.fog.start ? 1 / (f.fog.end - f.fog.start) : 0;
+  f.fogMode = !G->fog ? 0 : G->fogMode == GL_LINEAR ? 1 : G->fogMode == GL_EXP2 ? 3 : 2;
+  f.alphaFunc = G->alphaTest ? int(G->alphaFunc) - GL_NEVER + 1 : 0;
+  f.alphaRef = G->alphaRef;
+  f.pointSize = G->pointSize;
+  return f;
 }
 
 // Draw n vertices (idx: vertex numbers, or null for first..first+n) with any desktop primitive.
@@ -256,7 +202,7 @@ void drawPrimitive(GLenum mode, GLint first, GLsizei n, const GLuint *idx)
   bool polygonal = mode >= GL_TRIANGLES && mode <= GL_POLYGON;
   auto at = [&](GLsizei i) { return idx ? idx[i] : GLuint(first + i); };
   std::vector<GLuint> out;
-  GLenum esMode = mode;
+  GLenum m = mode;
 
   if(polygonal && G->polygonMode != GL_FILL) {
     // outlines (or corners) of every face
@@ -282,33 +228,30 @@ void drawPrimitive(GLenum mode, GLint first, GLsizei n, const GLuint *idx)
         }
       }
     }
-    esMode = G->polygonMode == GL_LINE ? GL_LINES : GL_POINTS;
+    m = G->polygonMode == GL_LINE ? GL_LINES : GL_POINTS;
   } else if(mode == GL_QUADS) {
     for(int i = 0; i + 3 < n; i += 4) {
       for(int k : {0, 1, 2, 0, 2, 3}) {
         out.push_back(at(i + k));
       }
     }
-    esMode = GL_TRIANGLES;
+    m = GL_TRIANGLES;
   } else {
     if(mode == GL_QUAD_STRIP) {
-      esMode = GL_TRIANGLE_STRIP;
+      m = GL_TRIANGLE_STRIP;
       n &= ~1;
     } else if(mode == GL_POLYGON) {
-      esMode = GL_TRIANGLE_FAN;
+      m = GL_TRIANGLE_FAN;
     }
     if(idx) {
       out.assign(idx, idx + n);
     }
   }
 
-  prepare();
-  glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
-  if(!out.empty()) {
-    glDrawElements(esMode, GLsizei(out.size()), GL_UNSIGNED_INT, out.data());
-  } else if(!idx) {
-    glDrawArrays(esMode, first, n);
+  if(out.empty() && idx) {
+    return; // fewer corners than one face
   }
+  mtlDraw(m, first, out.empty() ? n : GLsizei(out.size()), out.empty() ? nullptr : out.data(), fixedState());
 }
 
 void drawVertices(GLenum mode, const std::vector<Vertex> &v)
@@ -325,17 +268,17 @@ void drawVertices(GLenum mode, const std::vector<Vertex> &v)
     return a;
   };
   GLint oldVBO;
-  glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &oldVBO);
-  attribPointer(GLKVertexAttribPosition, arr(&v[0].pos, 4), {});
-  attribPointer(GLKVertexAttribNormal, arr(&v[0].normal, 3), {});
-  attribPointer(GLKVertexAttribColor, arr(&v[0].color, 4), {});
-  attribPointer(GLKVertexAttribTexCoord0, arr(&v[0].tex[0], 4), {});
-  attribPointer(GLKVertexAttribTexCoord1, arr(&v[0].tex[1], 4), {});
+  mglGetIntegerv(GL_ARRAY_BUFFER_BINDING, &oldVBO);
+  attribPointer(ATTR_VERTEX, arr(&v[0].pos, 4), {});
+  attribPointer(ATTR_NORMAL, arr(&v[0].normal, 3), {});
+  attribPointer(ATTR_COLOR, arr(&v[0].color, 4), {});
+  attribPointer(ATTR_TEX0, arr(&v[0].tex[0], 4), {});
+  attribPointer(ATTR_TEX1, arr(&v[0].tex[1], 4), {});
   drawPrimitive(mode, 0, GLsizei(v.size()), nullptr);
-  for(GLuint i = GLKVertexAttribPosition; i <= GLKVertexAttribTexCoord1; i++) {
-    glDisableVertexAttribArray(i);
+  for(GLuint i = ATTR_VERTEX; i <= ATTR_TEX1; i++) {
+    mglDisableVertexAttribArray(i);
   }
-  glBindBuffer(GL_ARRAY_BUFFER, oldVBO);
+  mglBindBuffer(GL_ARRAY_BUFFER, oldVBO);
 }
 
 void drawClientArrays(GLenum mode, GLint first, GLsizei n, const GLuint *idx)
@@ -344,31 +287,25 @@ void drawClientArrays(GLenum mode, GLint first, GLsizei n, const GLuint *idx)
     return;
   }
   GLint oldVBO, oldIBO;
-  glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &oldVBO);
-  glGetIntegerv(GL_ELEMENT_ARRAY_BUFFER_BINDING, &oldIBO);
-  attribPointer(GLKVertexAttribPosition, G->vertex, G->cur.pos);
-  attribPointer(GLKVertexAttribNormal, G->normalA, GLKVector4MakeWithVector3(G->cur.normal, 0));
-  attribPointer(GLKVertexAttribColor, G->colorA, G->cur.color);
-  attribPointer(GLKVertexAttribTexCoord0, G->texA[0], G->cur.tex[0]);
-  attribPointer(GLKVertexAttribTexCoord1, G->texA[1], G->cur.tex[1]);
-  // shortcut: the texture matrix is not applied to client arrays (GLKBaseEffect has none), only to
+  mglGetIntegerv(GL_ARRAY_BUFFER_BINDING, &oldVBO);
+  mglGetIntegerv(GL_ELEMENT_ARRAY_BUFFER_BINDING, &oldIBO);
+  attribPointer(ATTR_VERTEX, G->vertex, G->cur.pos);
+  attribPointer(ATTR_NORMAL, G->normalA, Vec4Make(G->cur.normal.x, G->cur.normal.y, G->cur.normal.z, 0));
+  attribPointer(ATTR_COLOR, G->colorA, G->cur.color);
+  attribPointer(ATTR_TEX0, G->texA[0], G->cur.tex[0]);
+  attribPointer(ATTR_TEX1, G->texA[1], G->cur.tex[1]);
+  // shortcut: the texture matrix is not applied to client arrays (neither fixed function nor glBegin needs it), only to
   // glBegin/glEnd geometry and to GLSL programs; transform the coordinates here if a patch needs it
   drawPrimitive(mode, first, n, idx);
-  for(GLuint i = GLKVertexAttribPosition; i <= GLKVertexAttribTexCoord1; i++) {
-    glDisableVertexAttribArray(i);
+  for(GLuint i = ATTR_VERTEX; i <= ATTR_TEX1; i++) {
+    mglDisableVertexAttribArray(i);
   }
-  glBindBuffer(GL_ARRAY_BUFFER, oldVBO);
-  glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, oldIBO);
+  mglBindBuffer(GL_ARRAY_BUFFER, oldVBO);
+  mglBindBuffer(GL_ELEMENT_ARRAY_BUFFER, oldIBO);
 }
 
 /* ------------------------------------------------ pixels ---- */
 
-// Gem's Apple pixel layouts -> something ES accepts
-struct Pixels {
-  GLenum format, type;
-  const void *data;
-  std::vector<uint8_t> buf;
-};
 int components(GLenum format)
 {
   switch(format) {
@@ -392,110 +329,112 @@ bool bytes(GLenum type)
 {
   return type == GL_UNSIGNED_BYTE || type == GL_UNSIGNED_INT_8_8_8_8 || type == GL_UNSIGNED_INT_8_8_8_8_REV;
 }
-void toES(Pixels &p, GLsizei w, GLsizei h, GLenum format, GLenum type, const void *data)
+// Gem's pixel layouts -> tightly packed RGBA, bytes or half floats
+struct Pixels {
+  bool half = false, alpha = true;
+  std::vector<uint8_t> buf;
+  const void *data() const { return buf.empty() ? nullptr : buf.data(); }
+};
+bool convert(Pixels &p, GLsizei w, GLsizei h, GLenum format, GLenum type, const void *data)
 {
-  p.format = format == GL_BGRA_EXT ? GL_RGBA : format == GL_BGR_EXT ? GL_RGB : format;
-  p.type = bytes(type) ? GL_UNSIGNED_BYTE : type == GL_DOUBLE ? GL_FLOAT : type;
-  p.data = data;
+  const int n = components(format);
+  p.half = type == GL_FLOAT || type == GL_DOUBLE;
+  p.alpha = n == 4 || n == 2 || format == GL_ALPHA;
   if(!data || w <= 0 || h <= 0) {
-    return;
+    return true;
   }
-  if(bytes(type) && components(format) == 4) {
-    uint8_t m[4];
-    order4(format, type, m);
-    if(m[0] == 0 && m[2] == 2) {
-      return;
+  if(!bytes(type) && !p.half) {
+    static int once;
+    if(!once++) {
+      gemgl_unsupported("this pixel type");
     }
-    size_t row = (G->unpackRow ? G->unpackRow : w) * 4;
-    p.buf.resize(row * h);
-    vImage_Buffer in = {const_cast<void *>(data), vImagePixelCount(h), vImagePixelCount(w), row};
-    vImage_Buffer out = {p.buf.data(), in.height, in.width, row};
-    vImagePermuteChannels_ARGB8888(&in, &out, m, kvImageNoFlags);
-    p.data = p.buf.data();
-  } else if(format == GL_BGR_EXT && bytes(type)) {
-    size_t row = ((G->unpackRow ? G->unpackRow : w) * 3 + G->unpackAlign - 1) / G->unpackAlign * G->unpackAlign;
-    p.buf.resize(row * h);
-    for(GLsizei y = 0; y < h; y++) {
-      const uint8_t *s = static_cast<const uint8_t *>(data) + y * row;
-      uint8_t *d = p.buf.data() + y * row;
-      for(GLsizei x = 0; x < w; x++, s += 3, d += 3) {
-        d[0] = s[2], d[1] = s[1], d[2] = s[0];
+    return false;
+  }
+  const size_t item = type == GL_DOUBLE ? 8 : type == GL_FLOAT ? 4 : 1, a = G->unpackAlign;
+  const size_t row = ((G->unpackRow ? G->unpackRow : w) * n * item + a - 1) / a * a;
+  p.buf.resize(size_t(w) * h * (p.half ? 8 : 4));
+  uint8_t m[4] = {0, 1, 2, 3};
+  if(n == 4) {
+    order4(format, type, m);
+    if(!p.half) {
+      vImage_Buffer in = {const_cast<void *>(data), vImagePixelCount(h), vImagePixelCount(w), row};
+      vImage_Buffer out = {p.buf.data(), in.height, in.width, size_t(w) * 4};
+      vImagePermuteChannels_ARGB8888(&in, &out, m, kvImageNoFlags);
+      return true;
+    }
+  } else if(n == 3) {
+    m[0] = format == GL_BGR_EXT ? 2 : 0, m[2] = 2 - m[0];
+  } else {
+    m[1] = m[2] = 0, m[3] = n - 1;
+  }
+  const int none = 4, black = 5; // no such component: alpha is 1; GL_ALPHA has no color
+  if(n == 3 || (n == 1 && format != GL_ALPHA)) {
+    m[3] = none;
+  }
+  if(format == GL_ALPHA) {
+    m[0] = m[1] = m[2] = black;
+  }
+  for(GLsizei y = 0; y < h; y++) {
+    const uint8_t *s = static_cast<const uint8_t *>(data) + y * row;
+    uint8_t *d = &p.buf[size_t(y) * w * (p.half ? 8 : 4)];
+    for(GLsizei x = 0; x < w * 4; x++) {
+      const int c = m[x & 3], i = x / 4 * n + c;
+      if(p.half) {
+        reinterpret_cast<__fp16 *>(d)[x] = c == none ? 1 : c == black ? 0 : item == 8 ? __fp16(reinterpret_cast<const double *>(s)[i]) : __fp16(reinterpret_cast<const float *>(s)[i]);
+      } else {
+        d[x] = c == none ? 255 : c == black ? 0 : s[i];
       }
     }
-    p.data = p.buf.data();
-  } else if(type == GL_DOUBLE) {
-    size_t n = size_t(G->unpackRow ? G->unpackRow : w) * h * components(format);
-    p.buf.resize(n * sizeof(float));
-    vDSP_vdpsp(static_cast<const double *>(data), 1, reinterpret_cast<float *>(p.buf.data()), 1, n);
-    p.data = p.buf.data();
-  } else if(type == GL_FLOAT && format == GL_BGRA_EXT) {
-    size_t n = size_t(G->unpackRow ? G->unpackRow : w) * h;
-    p.buf.resize(n * 16);
-    const float *s = static_cast<const float *>(data);
-    float *d = reinterpret_cast<float *>(p.buf.data());
-    for(size_t i = 0; i < n; i++, s += 4, d += 4) {
-      d[0] = s[2], d[1] = s[1], d[2] = s[0], d[3] = s[3];
-    }
-    p.data = p.buf.data();
   }
-}
-GLint internalFormat(const Pixels &p)
-{
-  if(p.type == GL_FLOAT) {
-    return p.format == GL_RGB ? GL_RGB16F : p.format == GL_RGBA ? GL_RGBA16F : GLint(p.format); // 32F is not filterable
-  }
-  return GLint(p.format);
+  return true;
 }
 
-// textured quad in window coordinates, origin bottom left
-void blit(GLuint tex, float x, float y, float w, float h, float z, float u, float v, GLKVector4 color)
-{
-  if(!G->blit) {
-    G->blit = [[GLKBaseEffect alloc] init];
-    G->blit.texture2d0.enabled = GL_TRUE;
-    G->blit.texture2d0.envMode = GLKTextureEnvModeModulate;
-  }
-  GLint vp[4], vbo, bound, unit;
-  glGetIntegerv(GL_VIEWPORT, vp);
-  glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &vbo);
-  glGetIntegerv(GL_ACTIVE_TEXTURE, &unit);
-  glActiveTexture(GL_TEXTURE0);
-  glGetIntegerv(GL_TEXTURE_BINDING_2D, &bound);
-  G->blit.transform.projectionMatrix = GLKMatrix4MakeOrtho(vp[0], vp[0] + vp[2], vp[1], vp[1] + vp[3], 0, 1);
-  G->blit.texture2d0.name = tex;
-  G->blit.useConstantColor = GL_TRUE;
-  G->blit.constantColor = color;
-  [G->blit prepareToDraw];
-  const float p[] = {x, y, -z, x + w, y, -z, x, y + h, -z, x + w, y + h, -z};
-  const float t[] = {0, 0, u, 0, 0, v, u, v};
-  glBindBuffer(GL_ARRAY_BUFFER, 0);
-  glEnableVertexAttribArray(GLKVertexAttribPosition);
-  glEnableVertexAttribArray(GLKVertexAttribTexCoord0);
-  glVertexAttribPointer(GLKVertexAttribPosition, 3, GL_FLOAT, GL_FALSE, 0, p);
-  glVertexAttribPointer(GLKVertexAttribTexCoord0, 2, GL_FLOAT, GL_FALSE, 0, t);
-  GLboolean cull = glIsEnabled(GL_CULL_FACE);
-  glDisable(GL_CULL_FACE);
-  glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
-  if(cull) {
-    glEnable(GL_CULL_FACE);
-  }
-  glDisableVertexAttribArray(GLKVertexAttribPosition);
-  glDisableVertexAttribArray(GLKVertexAttribTexCoord0);
-  glBindBuffer(GL_ARRAY_BUFFER, vbo);
-  glBindTexture(GL_TEXTURE_2D, bound);
-  glActiveTexture(unit);
-}
-
-GLuint tempTexture()
+GLuint tempTexture(GLsizei w, GLsizei h, const void *rgba)
 {
   GLuint t;
-  glGenTextures(1, &t);
-  glBindTexture(GL_TEXTURE_2D, t);
-  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+  mglGenTextures(1, &t);
+  mglBindTexture(GL_TEXTURE_2D, t);
+  mglTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+  mglTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+  if(rgba) {
+    mtlTexImage(w, h, false, true, rgba);
+  }
   return t;
+}
+// draw the texture bound to unit 0 as a rectangle in window coordinates, origin bottom left
+void blit(float x, float y, float w, float h, float z, Vec4 color)
+{
+  GLint vp[4];
+  mglGetIntegerv(GL_VIEWPORT, vp);
+  const GLint p = program();
+  GemState f = {};
+  f.mvp = Mat4MakeOrtho(vp[0], vp[0] + vp[2], vp[1], vp[1] + vp[3], 0, 1);
+  f.mv = f.proj = f.normal = f.texM[0] = f.texM[1] = Mat4Identity;
+  f.tex[0] = 1;
+  const float quad[] = {x, y, -z, 0, 0, x + w, y, -z, 1, 0, x, y + h, -z, 0, 1, x + w, y + h, -z, 1, 1};
+  Array pos, tex, off;
+  pos.on = tex.on = true;
+  pos.size = 3, tex.size = 2;
+  pos.stride = tex.stride = 5 * sizeof(float);
+  pos.ptr = quad, tex.ptr = quad + 3;
+  GLint vbo;
+  mglGetIntegerv(GL_ARRAY_BUFFER_BINDING, &vbo);
+  attribPointer(ATTR_VERTEX, pos, {});
+  attribPointer(ATTR_NORMAL, off, {});
+  attribPointer(ATTR_COLOR, off, color);
+  attribPointer(ATTR_TEX0, tex, {});
+  attribPointer(ATTR_TEX1, off, {});
+  const GLboolean cull = mglIsEnabled(GL_CULL_FACE);
+  mglDisable(GL_CULL_FACE);
+  mglUseProgram(0);
+  mtlDraw(GL_TRIANGLE_STRIP, 0, 4, nullptr, f);
+  mglUseProgram(p);
+  if(cull) {
+    mglEnable(GL_CULL_FACE);
+  }
+  mglDisableVertexAttribArray(ATTR_VERTEX);
+  mglDisableVertexAttribArray(ATTR_TEX0);
+  mglBindBuffer(GL_ARRAY_BUFFER, vbo);
 }
 
 /* ------------------------------------------------ evaluators ---- */
@@ -508,11 +447,11 @@ float bernstein(int n, int i, float t)
   }
   return c * powf(t, i) * powf(1 - t, n - i);
 }
-GLKVector4 evalMap(const Map &m, float u, float v)
+Vec4 evalMap(const Map &m, float u, float v)
 {
   u = (u - m.u1) / (m.u2 - m.u1);
   v = m.vorder > 1 ? (v - m.v1) / (m.v2 - m.v1) : 0;
-  GLKVector4 r = {{0, 0, 0, 1}};
+  Vec4 r = {{0, 0, 0, 1}};
   for(int c = 0; c < m.dim; c++) {
     r.v[c] = 0;
   }
@@ -545,7 +484,7 @@ const Map *activeMap(const std::map<GLenum, Map> &maps, GLenum target)
   auto it = maps.find(target);
   return it == maps.end() || it->second.pts.empty() ? nullptr : &it->second;
 }
-void emit(GLKVector4 p)
+void emit(Vec4 p)
 {
   G->cur.pos = p;
   if(!G->inBegin) {
@@ -553,8 +492,8 @@ void emit(GLKVector4 p)
   }
   Vertex v = G->cur;
   for(int i = 0; i < UNITS; i++) {
-    if(!identity(G->texM[i].back()) && !G->program) {
-      v.tex[i] = GLKMatrix4MultiplyVector4(G->texM[i].back(), v.tex[i]);
+    if(!identity(G->texM[i].back()) && !program()) {
+      v.tex[i] = Mat4MultiplyVector4(G->texM[i].back(), v.tex[i]);
     }
   }
   G->verts.push_back(v);
@@ -569,21 +508,19 @@ bool *flag(GLenum cap)
   case GL_COLOR_MATERIAL: return &G->colorMaterial;
   case GL_NORMALIZE:      return &G->normalize;
   case GL_FOG:            return &G->fog;
+  case GL_ALPHA_TEST:     return &G->alphaTest;
   case GL_AUTO_NORMAL:    return &G->autoNormal;
   case GL_TEXTURE_2D:     return &G->texOn[G->unit];
   default:
-    if(cap >= GL_LIGHT0 && cap < GL_LIGHT0 + LIGHTS) {
-      return &G->light[cap - GL_LIGHT0].on;
-    }
     return nullptr;
   }
 }
-const GLenum esCaps[] = {GL_BLEND, GL_DEPTH_TEST, GL_CULL_FACE, GL_SCISSOR_TEST, GL_STENCIL_TEST, GL_DITHER,
+const GLenum drawCaps[] = {GL_BLEND, GL_DEPTH_TEST, GL_CULL_FACE, GL_SCISSOR_TEST, GL_STENCIL_TEST, GL_DITHER,
                          GL_POLYGON_OFFSET_FILL, GL_SAMPLE_ALPHA_TO_COVERAGE, GL_SAMPLE_COVERAGE
                         };
-bool isESCap(GLenum cap)
+bool isDrawCap(GLenum cap)
 {
-  return std::find(std::begin(esCaps), std::end(esCaps), cap) != std::end(esCaps);
+  return std::find(std::begin(drawCaps), std::end(drawCaps), cap) != std::end(drawCaps);
 }
 void setCap(GLenum cap, bool on)
 {
@@ -592,31 +529,33 @@ void setCap(GLenum cap, bool on)
   }
   if(bool *f = flag(cap)) {
     *f = on;
-  } else if(isESCap(cap)) {
-    on ? glEnable(cap) : glDisable(cap);
+  } else if(cap >= GL_LIGHT0 && cap < GL_LIGHT0 + LIGHTS) {
+    G->light[cap - GL_LIGHT0].on = on;
+  } else if(isDrawCap(cap)) {
+    on ? mglEnable(cap) : mglDisable(cap);
   }
 }
-void multMatrix(GLKMatrix4 m)
+void multMatrix(Mat4 m)
 {
   if(record([=] { multMatrix(m); })) {
     return;
   }
-  GLKMatrix4 &t = G->stack().back();
-  t = GLKMatrix4Multiply(t, m);
+  Mat4 &t = G->stack().back();
+  t = Mat4Multiply(t, m);
 }
 void material(GLenum name, std::array<GLfloat, 4> v)
 {
   if(record([=] { material(name, v); })) {
     return;
   }
-  GLKVector4 c = vec4(v.data());
+  Vec4 c = vec4(v.data());
   switch(name) {
-  case GL_AMBIENT:   G->matAmbient = c; break;
-  case GL_DIFFUSE:   G->matDiffuse = c; break;
-  case GL_SPECULAR:  G->matSpecular = c; break;
-  case GL_EMISSION:  G->matEmission = c; break;
-  case GL_SHININESS: G->shininess = v[0]; break;
-  case GL_AMBIENT_AND_DIFFUSE: G->matAmbient = G->matDiffuse = c; break;
+  case GL_AMBIENT:   G->mat.ambient = c; break;
+  case GL_DIFFUSE:   G->mat.diffuse = c; break;
+  case GL_SPECULAR:  G->mat.specular = c; break;
+  case GL_EMISSION:  G->mat.emission = c; break;
+  case GL_SHININESS: G->mat.shininess = v[0]; break;
+  case GL_AMBIENT_AND_DIFFUSE: G->mat.ambient = G->mat.diffuse = c; break;
   }
 }
 void light(GLenum id, GLenum name, const GLfloat *v)
@@ -624,15 +563,15 @@ void light(GLenum id, GLenum name, const GLfloat *v)
   if(id < GL_LIGHT0 || id >= GL_LIGHT0 + LIGHTS) {
     return;
   }
-  Light &l = G->light[id - GL_LIGHT0];
-  const GLKMatrix4 &mv = G->mv.back();
+  GemLight &l = G->light[id - GL_LIGHT0];
+  const Mat4 &mv = G->mv.back();
   switch(name) {
   case GL_AMBIENT:  l.ambient = vec4(v); break;
   case GL_DIFFUSE:  l.diffuse = vec4(v); break;
   case GL_SPECULAR: l.specular = vec4(v); break;
-  case GL_POSITION: l.position = GLKMatrix4MultiplyVector4(mv, vec4(v)); break;
+  case GL_POSITION: l.position = Mat4MultiplyVector4(mv, vec4(v)); break;
   case GL_SPOT_DIRECTION:
-    l.spotDirection = GLKMatrix4MultiplyVector3(mv, GLKVector3Make(v[0], v[1], v[2]));
+    l.spotDirection = Mat4MultiplyVector3(mv, Vec3Make(v[0], v[1], v[2]));
     break;
   case GL_SPOT_EXPONENT: l.spotExponent = v[0]; break;
   case GL_SPOT_CUTOFF:   l.spotCutoff = v[0]; break;
@@ -646,63 +585,6 @@ int lightDim(GLenum name)
   return name == GL_SPOT_DIRECTION ? 3 : name >= GL_AMBIENT && name <= GL_POSITION ? 4 : 1;
 }
 
-/* ------------------------------------------------ GLSL ---- */
-
-void replaceAll(std::string &s, const std::string &from, const std::string &to)
-{
-  for(size_t p = 0; (p = s.find(from, p)) != std::string::npos;) {
-    size_t e = p + from.size();
-    bool word = (p && (isalnum(s[p - 1]) || s[p - 1] == '_')) || (e < s.size() && (isalnum(s[e]) || s[e] == '_'));
-    if(word) {
-      p = e;
-    } else {
-      s.replace(p, from.size(), to);
-      p += to.size();
-    }
-  }
-}
-// Gem patches ship desktop GLSL 1.x: keep it working by declaring the built-ins ES dropped.
-// Shaders that already say "#version 100" or "#version 300 es" are passed through.
-std::string translate(std::string s, bool vertex)
-{
-  size_t v = s.find("#version");
-  if(v != std::string::npos) {
-    size_t eol = s.find('\n', v);
-    std::string line = s.substr(v, eol - v);
-    if(line.find(" es") != std::string::npos || line.find("100") != std::string::npos) {
-      return s;
-    }
-    s.erase(v, eol == std::string::npos ? eol : eol - v);
-  }
-  static const std::pair<const char *, const char *> names[] = {
-    {"gl_ModelViewProjectionMatrix", "gem_ModelViewProjectionMatrix"}, {"gl_ModelViewMatrix", "gem_ModelViewMatrix"},
-    {"gl_ProjectionMatrix", "gem_ProjectionMatrix"}, {"gl_NormalMatrix", "gem_NormalMatrix"},
-    {"gl_TextureMatrix", "gem_TextureMatrix"}, {"gl_Vertex", "gem_Vertex"}, {"gl_Normal", "gem_Normal"},
-    {"gl_MultiTexCoord0", "gem_MultiTexCoord0"}, {"gl_MultiTexCoord1", "gem_MultiTexCoord1"},
-    {"gl_TexCoord", "gem_TexCoord"}, {"gl_FrontColor", "gem_FrontColor"},
-    {"ftransform()", "(gem_ModelViewProjectionMatrix * gem_Vertex)"},
-  };
-  for(auto &n : names) {
-    replaceAll(s, n.first, n.second);
-  }
-  replaceAll(s, "gl_Color", vertex ? "gem_Color" : "gem_FrontColor");
-  std::string head = "precision highp float;\nprecision highp int;\n"
-                     "varying vec4 gem_TexCoord[2];\nvarying vec4 gem_FrontColor;\n"
-                     "uniform mat4 gem_ModelViewProjectionMatrix, gem_ModelViewMatrix, gem_ProjectionMatrix, gem_TextureMatrix[2];\n"
-                     "uniform mat3 gem_NormalMatrix;\n";
-  if(vertex) {
-    head += "attribute vec4 gem_Vertex, gem_Color, gem_MultiTexCoord0, gem_MultiTexCoord1;\nattribute vec3 gem_Normal;\n"
-            "uniform float gem_PointSize;\n";
-    size_t m = s.find("main"), b = m == std::string::npos ? m : s.find('{', m);
-    if(b != std::string::npos) {
-      s.insert(b + 1, " gl_PointSize = gem_PointSize; gem_FrontColor = gem_Color; "
-               "gem_TexCoord[0] = gem_MultiTexCoord0; gem_TexCoord[1] = gem_MultiTexCoord1; ");
-    }
-  } else {
-    head = "#extension GL_OES_standard_derivatives : enable\n" + head;
-  }
-  return "#version 100\n" + head + s;
-}
 } // namespace
 
 /* ================================================ API ==== */
@@ -711,10 +593,7 @@ void gemgl_reset(void)
 {
   delete G;
   G = new State;
-}
-void gemgl_setDefaultFramebuffer(GLuint fbo)
-{
-  G->defaultFBO = fbo;
+  mtlReset();
 }
 
 extern "C" {
@@ -747,19 +626,19 @@ void gemgl_glColor4f(GLfloat r, GLfloat g, GLfloat b, GLfloat a)
   if(!G->inBegin && record([=] { gemgl_glColor4f(r, g, b, a); })) {
     return;
   }
-  G->cur.color = GLKVector4Make(r, g, b, a);
+  G->cur.color = Vec4Make(r, g, b, a);
 }
 void gemgl_glNormal3f(GLfloat x, GLfloat y, GLfloat z)
 {
-  G->cur.normal = GLKVector3Make(x, y, z);
+  G->cur.normal = Vec3Make(x, y, z);
 }
 void gemgl_glTexCoord4f(GLfloat s, GLfloat t, GLfloat r, GLfloat q)
 {
-  G->cur.tex[0] = GLKVector4Make(s, t, r, q);
+  G->cur.tex[0] = Vec4Make(s, t, r, q);
 }
 void gemgl_glVertex4f(GLfloat x, GLfloat y, GLfloat z, GLfloat w)
 {
-  emit(GLKVector4Make(x, y, z, w));
+  emit(Vec4Make(x, y, z, w));
 }
 
 // the type zoo (colors and normals of integer types are normalized)
@@ -802,15 +681,15 @@ void gemgl_glVertex4f(GLfloat x, GLfloat y, GLfloat z, GLfloat w)
 
 void gemgl_glRasterPos4f(GLfloat x, GLfloat y, GLfloat z, GLfloat w)
 {
-  GLKVector4 c = GLKMatrix4MultiplyVector4(GLKMatrix4Multiply(G->proj.back(), G->mv.back()), GLKVector4Make(x, y, z, w));
+  Vec4 c = Mat4MultiplyVector4(Mat4Multiply(G->proj.back(), G->mv.back()), Vec4Make(x, y, z, w));
   G->rasterValid = c.w > 0 && fabsf(c.x) <= c.w && fabsf(c.y) <= c.w && fabsf(c.z) <= c.w;
   G->rasterColor = G->cur.color;
   if(!G->rasterValid) {
     return;
   }
   GLint vp[4];
-  glGetIntegerv(GL_VIEWPORT, vp);
-  G->raster = GLKVector4Make(vp[0] + (c.x / c.w + 1) * vp[2] / 2, vp[1] + (c.y / c.w + 1) * vp[3] / 2, (c.z / c.w + 1) / 2, 1);
+  mglGetIntegerv(GL_VIEWPORT, vp);
+  G->raster = Vec4Make(vp[0] + (c.x / c.w + 1) * vp[2] / 2, vp[1] + (c.y / c.w + 1) * vp[3] / 2, (c.z / c.w + 1) / 2, 1);
 }
 FAMILY(f, GLfloat)
 FAMILY(d, GLdouble) FAMILY4(d, GLdouble)
@@ -840,7 +719,7 @@ void gemglx_MultiTexCoord4f(GLenum unit, GLfloat s, GLfloat t, GLfloat r, GLfloa
 {
   unsigned u = unit - GL_TEXTURE0;
   if(u < UNITS) {
-    G->cur.tex[u] = GLKVector4Make(s, t, r, q);
+    G->cur.tex[u] = Vec4Make(s, t, r, q);
   }
 }
 void gemglx_MultiTexCoord2f(GLenum unit, GLfloat s, GLfloat t) { gemglx_MultiTexCoord4f(unit, s, t, 0, 1); }
@@ -849,7 +728,7 @@ void gemglx_MultiTexCoord2f(GLenum unit, GLfloat s, GLfloat t) { gemglx_MultiTex
 static void setArray(Array &a, GLint size, GLenum type, GLsizei stride, const void *ptr)
 {
   GLint vbo;
-  glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &vbo);
+  mglGetIntegerv(GL_ARRAY_BUFFER_BINDING, &vbo);
   a.size = size, a.type = type, a.stride = stride, a.ptr = ptr, a.vbo = vbo;
 }
 void gemgl_glVertexPointer(GLint size, GLenum type, GLsizei stride, const void *p) { setArray(G->vertex, size, type, stride, p); }
@@ -887,11 +766,14 @@ void gemgl_glDrawElements(GLenum mode, GLsizei n, GLenum type, const void *indic
     return;
   }
   GLint ibo;
-  glGetIntegerv(GL_ELEMENT_ARRAY_BUFFER_BINDING, &ibo);
+  mglGetIntegerv(GL_ELEMENT_ARRAY_BUFFER_BINDING, &ibo);
   size_t sz = type == GL_UNSIGNED_INT ? 4 : type == GL_UNSIGNED_SHORT ? 2 : 1;
   const void *p = indices;
   if(ibo) {
-    p = glMapBufferRange(GL_ELEMENT_ARRAY_BUFFER, reinterpret_cast<GLintptr>(indices), n * sz, GL_MAP_READ_BIT);
+    const size_t at = reinterpret_cast<size_t>(indices);
+    GLint size;
+    mglGetBufferParameteriv(GL_ELEMENT_ARRAY_BUFFER, GL_BUFFER_SIZE, &size);
+    p = at + n * sz <= size_t(size) ? static_cast<const char *>(mglMapBuffer(GL_ELEMENT_ARRAY_BUFFER, GL_READ_ONLY)) + at : nullptr;
   }
   if(!p) {
     return;
@@ -899,9 +781,6 @@ void gemgl_glDrawElements(GLenum mode, GLsizei n, GLenum type, const void *indic
   std::vector<GLuint> idx(n);
   for(GLsizei i = 0; i < n; i++) {
     idx[i] = sz == 4 ? static_cast<const GLuint *>(p)[i] : sz == 2 ? static_cast<const GLushort *>(p)[i] : static_cast<const GLubyte *>(p)[i];
-  }
-  if(ibo) {
-    glUnmapBuffer(GL_ELEMENT_ARRAY_BUFFER);
   }
   drawClientArrays(mode, 0, n, idx.data());
 }
@@ -916,14 +795,14 @@ void gemgl_glMatrixMode(GLenum m)
 }
 void gemgl_glLoadMatrixf(const GLfloat *m)
 {
-  GLKMatrix4 k = GLKMatrix4MakeWithArray(const_cast<GLfloat *>(m));
+  Mat4 k = Mat4MakeWithArray(const_cast<GLfloat *>(m));
   if(record([=] { G->stack().back() = k; })) {
     return;
   }
   G->stack().back() = k;
 }
-void gemgl_glLoadIdentity(void) { gemgl_glLoadMatrixf(GLKMatrix4Identity.m); }
-void gemgl_glMultMatrixf(const GLfloat *m) { multMatrix(GLKMatrix4MakeWithArray(const_cast<GLfloat *>(m))); }
+void gemgl_glLoadIdentity(void) { gemgl_glLoadMatrixf(Mat4Identity.m); }
+void gemgl_glMultMatrixf(const GLfloat *m) { multMatrix(Mat4MakeWithArray(const_cast<GLfloat *>(m))); }
 void gemgl_glLoadMatrixd(const GLdouble *m)
 {
   GLfloat f[16];
@@ -946,7 +825,7 @@ void gemgl_glPushMatrix(void)
     G->error = GL_STACK_OVERFLOW;
     return;
   }
-  GLKMatrix4 top = s.back();
+  Mat4 top = s.back();
   s.push_back(top);
 }
 void gemgl_glPopMatrix(void)
@@ -961,24 +840,24 @@ void gemgl_glPopMatrix(void)
   }
   s.pop_back();
 }
-void gemgl_glTranslatef(GLfloat x, GLfloat y, GLfloat z) { multMatrix(GLKMatrix4MakeTranslation(x, y, z)); }
+void gemgl_glTranslatef(GLfloat x, GLfloat y, GLfloat z) { multMatrix(Mat4MakeTranslation(x, y, z)); }
 void gemgl_glTranslated(GLdouble x, GLdouble y, GLdouble z) { gemgl_glTranslatef(x, y, z); }
-void gemgl_glScalef(GLfloat x, GLfloat y, GLfloat z) { multMatrix(GLKMatrix4MakeScale(x, y, z)); }
+void gemgl_glScalef(GLfloat x, GLfloat y, GLfloat z) { multMatrix(Mat4MakeScale(x, y, z)); }
 void gemgl_glScaled(GLdouble x, GLdouble y, GLdouble z) { gemgl_glScalef(x, y, z); }
 void gemgl_glRotatef(GLfloat a, GLfloat x, GLfloat y, GLfloat z)
 {
-  if(x || y || z) { // GLKit normalizes the axis: a zero axis would yield NaNs
-    multMatrix(GLKMatrix4MakeRotation(GLKMathDegreesToRadians(a), x, y, z));
+  if(x || y || z) {
+    multMatrix(Mat4MakeRotation(a * float(M_PI) / 180, x, y, z));
   }
 }
 void gemgl_glRotated(GLdouble a, GLdouble x, GLdouble y, GLdouble z) { gemgl_glRotatef(a, x, y, z); }
 void gemgl_glFrustum(GLdouble l, GLdouble r, GLdouble b, GLdouble t, GLdouble n, GLdouble f)
 {
-  multMatrix(GLKMatrix4MakeFrustum(l, r, b, t, n, f));
+  multMatrix(Mat4MakeFrustum(l, r, b, t, n, f));
 }
 void gemgl_glOrtho(GLdouble l, GLdouble r, GLdouble b, GLdouble t, GLdouble n, GLdouble f)
 {
-  multMatrix(GLKMatrix4MakeOrtho(l, r, b, t, n, f));
+  multMatrix(Mat4MakeOrtho(l, r, b, t, n, f));
 }
 
 /* --- enable, attributes --- */
@@ -986,31 +865,34 @@ void gemgl_glEnable(GLenum cap) { setCap(cap, true); }
 void gemgl_glDisable(GLenum cap) { setCap(cap, false); }
 GLboolean gemgl_glIsEnabled(GLenum cap)
 {
+  if(cap >= GL_LIGHT0 && cap < GL_LIGHT0 + LIGHTS) {
+    return G->light[cap - GL_LIGHT0].on != 0;
+  }
   bool *f = flag(cap);
-  return f ? *f : isESCap(cap) ? glIsEnabled(cap) : GL_FALSE;
+  return f ? *f : isDrawCap(cap) ? mglIsEnabled(cap) : GL_FALSE;
 }
 void gemgl_glPushAttrib(GLbitfield mask)
 {
   Saved s;
   s.a = *G;
   s.mask = mask;
-  for(GLenum c : esCaps) {
-    s.caps.push_back({c, glIsEnabled(c)});
+  for(GLenum c : drawCaps) {
+    s.caps.push_back({c, mglIsEnabled(c)});
   }
-  glGetIntegerv(GL_VIEWPORT, s.viewport);
-  glGetIntegerv(GL_SCISSOR_BOX, s.scissor);
-  glGetIntegerv(GL_BLEND_SRC_RGB, &s.blend[0]);
-  glGetIntegerv(GL_BLEND_DST_RGB, &s.blend[1]);
-  glGetIntegerv(GL_BLEND_SRC_ALPHA, &s.blend[2]);
-  glGetIntegerv(GL_BLEND_DST_ALPHA, &s.blend[3]);
-  glGetIntegerv(GL_BLEND_EQUATION_RGB, &s.blendEq);
-  glGetIntegerv(GL_DEPTH_FUNC, &s.depthFunc);
-  glGetIntegerv(GL_CULL_FACE_MODE, &s.cullMode);
-  glGetIntegerv(GL_FRONT_FACE, &s.frontFace);
-  glGetBooleanv(GL_DEPTH_WRITEMASK, &s.depthMask);
-  glGetBooleanv(GL_COLOR_WRITEMASK, s.colorMask);
-  glGetFloatv(GL_COLOR_CLEAR_VALUE, s.clear);
-  glGetFloatv(GL_LINE_WIDTH, &s.lineWidth);
+  mglGetIntegerv(GL_VIEWPORT, s.viewport);
+  mglGetIntegerv(GL_SCISSOR_BOX, s.scissor);
+  mglGetIntegerv(GL_BLEND_SRC_RGB, &s.blend[0]);
+  mglGetIntegerv(GL_BLEND_DST_RGB, &s.blend[1]);
+  mglGetIntegerv(GL_BLEND_SRC_ALPHA, &s.blend[2]);
+  mglGetIntegerv(GL_BLEND_DST_ALPHA, &s.blend[3]);
+  mglGetIntegerv(GL_BLEND_EQUATION, &s.blendEq);
+  mglGetIntegerv(GL_DEPTH_FUNC, &s.depthFunc);
+  mglGetIntegerv(GL_CULL_FACE_MODE, &s.cullMode);
+  mglGetIntegerv(GL_FRONT_FACE, &s.frontFace);
+  mglGetBooleanv(GL_DEPTH_WRITEMASK, &s.depthMask);
+  mglGetBooleanv(GL_COLOR_WRITEMASK, s.colorMask);
+  mglGetFloatv(GL_COLOR_CLEAR_VALUE, s.clear);
+  mglGetFloatv(GL_LINE_WIDTH, &s.lineWidth);
   G->attribs.push_back(s);
 }
 void gemgl_glPopAttrib(void)
@@ -1026,7 +908,7 @@ void gemgl_glPopAttrib(void)
   auto cap = [&](GLenum c) {
     for(auto &p : s.caps) {
       if(p.first == c) {
-        p.second ? glEnable(c) : glDisable(c);
+        p.second ? mglEnable(c) : mglDisable(c);
       }
     }
   };
@@ -1048,15 +930,13 @@ void gemgl_glPopAttrib(void)
   if(m & GL_LIGHTING_BIT) {
     std::copy(a.light, a.light + LIGHTS, G->light);
     G->twoSided = a.twoSided, G->modelAmbient = a.modelAmbient;
-    G->matAmbient = a.matAmbient, G->matDiffuse = a.matDiffuse, G->matSpecular = a.matSpecular;
-    G->matEmission = a.matEmission, G->shininess = a.shininess;
+    G->mat = a.mat;
   }
   if(m & (GL_ENABLE_BIT | GL_FOG_BIT)) {
     G->fog = a.fog;
   }
   if(m & GL_FOG_BIT) {
-    G->fogMode = a.fogMode, G->fogColor = a.fogColor, G->fogDensity = a.fogDensity;
-    G->fogStart = a.fogStart, G->fogEnd = a.fogEnd;
+    G->fogMode = a.fogMode, G->fogP = a.fogP;
   }
   if(m & (GL_ENABLE_BIT | GL_TEXTURE_BIT)) {
     std::copy(a.texOn, a.texOn + UNITS, G->texOn);
@@ -1065,10 +945,10 @@ void gemgl_glPopAttrib(void)
     std::copy(a.env, a.env + UNITS, G->env);
     std::copy(a.texName, a.texName + UNITS, G->texName);
     for(int i = 0; i < UNITS; i++) {
-      glActiveTexture(GL_TEXTURE0 + i);
-      glBindTexture(GL_TEXTURE_2D, a.texName[i]);
+      mglActiveTexture(GL_TEXTURE0 + i);
+      mglBindTexture(GL_TEXTURE_2D, a.texName[i]);
     }
-    glActiveTexture(GL_TEXTURE0 + G->unit);
+    mglActiveTexture(GL_TEXTURE0 + G->unit);
   }
   if(m & (GL_ENABLE_BIT | GL_TRANSFORM_BIT)) {
     G->normalize = a.normalize;
@@ -1088,30 +968,34 @@ void gemgl_glPopAttrib(void)
   if(m & GL_POLYGON_BIT) {
     G->polygonMode = a.polygonMode;
     cap(GL_CULL_FACE);
-    glCullFace(s.cullMode);
-    glFrontFace(s.frontFace);
+    mglCullFace(s.cullMode);
+    mglFrontFace(s.frontFace);
   }
   if(m & GL_LINE_BIT) {
-    glLineWidth(s.lineWidth);
+    mglLineWidth(s.lineWidth);
   }
   if(m & GL_VIEWPORT_BIT) {
-    glViewport(s.viewport[0], s.viewport[1], s.viewport[2], s.viewport[3]);
+    mglViewport(s.viewport[0], s.viewport[1], s.viewport[2], s.viewport[3]);
   }
   if(m & GL_SCISSOR_BIT) {
     cap(GL_SCISSOR_TEST);
-    glScissor(s.scissor[0], s.scissor[1], s.scissor[2], s.scissor[3]);
+    mglScissor(s.scissor[0], s.scissor[1], s.scissor[2], s.scissor[3]);
+  }
+  if(m & (GL_ENABLE_BIT | GL_COLOR_BUFFER_BIT)) {
+    G->alphaTest = a.alphaTest;
   }
   if(m & GL_COLOR_BUFFER_BIT) {
+    G->alphaFunc = a.alphaFunc, G->alphaRef = a.alphaRef;
     cap(GL_BLEND);
-    glBlendFuncSeparate(s.blend[0], s.blend[1], s.blend[2], s.blend[3]);
-    glBlendEquation(s.blendEq);
-    glColorMask(s.colorMask[0], s.colorMask[1], s.colorMask[2], s.colorMask[3]);
-    glClearColor(s.clear[0], s.clear[1], s.clear[2], s.clear[3]);
+    mglBlendFuncSeparate(s.blend[0], s.blend[1], s.blend[2], s.blend[3]);
+    mglBlendEquation(s.blendEq);
+    mglColorMask(s.colorMask[0], s.colorMask[1], s.colorMask[2], s.colorMask[3]);
+    mglClearColor(s.clear[0], s.clear[1], s.clear[2], s.clear[3]);
   }
   if(m & GL_DEPTH_BUFFER_BIT) {
     cap(GL_DEPTH_TEST);
-    glDepthFunc(s.depthFunc);
-    glDepthMask(s.depthMask);
+    mglDepthFunc(s.depthFunc);
+    mglDepthMask(s.depthMask);
   }
 }
 
@@ -1161,16 +1045,16 @@ void gemgl_glMaterialf(GLenum, GLenum name, GLfloat v)
   }
 }
 void gemgl_glMateriali(GLenum f, GLenum name, GLint v) { gemgl_glMaterialf(f, name, v); }
-void gemgl_glColorMaterial(GLenum, GLenum) {} // GLKit always tracks ambient+diffuse
-void gemgl_glShadeModel(GLenum) {}            // ES interpolates; there is no flat mode
+void gemgl_glColorMaterial(GLenum, GLenum) {} // always tracks ambient+diffuse
+void gemgl_glShadeModel(GLenum) {}            // always smooth
 void gemgl_glFogfv(GLenum name, const GLfloat *v)
 {
   switch(name) {
   case GL_FOG_MODE:    G->fogMode = v[0]; break;
-  case GL_FOG_DENSITY: G->fogDensity = v[0]; break;
-  case GL_FOG_START:   G->fogStart = v[0]; break;
-  case GL_FOG_END:     G->fogEnd = v[0]; break;
-  case GL_FOG_COLOR:   G->fogColor = vec4(v); break;
+  case GL_FOG_DENSITY: G->fogP.density = v[0]; break;
+  case GL_FOG_START:   G->fogP.start = v[0]; break;
+  case GL_FOG_END:     G->fogP.end = v[0]; break;
+  case GL_FOG_COLOR:   G->fogP.color = vec4(v); break;
   }
 }
 void gemgl_glFogf(GLenum name, GLfloat v)
@@ -1183,7 +1067,7 @@ void gemgl_glFogi(GLenum name, GLint v) { gemgl_glFogf(name, v); }
 void gemgl_glFogiv(GLenum name, const GLint *v)
 {
   if(name == GL_FOG_COLOR) {
-    G->fogColor = GLKVector4Make(NI(v[0]), NI(v[1]), NI(v[2]), NI(v[3]));
+    G->fogP.color = Vec4Make(NI(v[0]), NI(v[1]), NI(v[2]), NI(v[3]));
   } else {
     gemgl_glFogi(name, v[0]);
   }
@@ -1193,7 +1077,7 @@ void gemgl_glFogiv(GLenum name, const GLint *v)
 void gemglx_ActiveTexture(GLenum t)
 {
   unsigned u = t - GL_TEXTURE0;
-  glActiveTexture(t);
+  mglActiveTexture(t);
   if(u < UNITS) {
     G->unit = u;
   }
@@ -1216,17 +1100,17 @@ void gemgl_glBindTexture(GLenum target, GLuint t)
   if(target == GL_TEXTURE_2D) {
     G->texName[G->unit] = t;
   }
-  glBindTexture(target, t);
+  mglBindTexture(target, t);
 }
 void gemgl_glDeleteTextures(GLsizei n, const GLuint *t)
 {
   for(GLsizei i = 0; i < n; i++) {
     std::replace(G->texName, G->texName + UNITS, t[i], 0u);
   }
-  glDeleteTextures(n, t);
+  mglDeleteTextures(n, t);
 }
-void gemgl_glGenTextures(GLsizei n, GLuint *t) { glGenTextures(n, t); }
-GLboolean gemgl_glIsTexture(GLuint t) { return glIsTexture(t); }
+void gemgl_glGenTextures(GLsizei n, GLuint *t) { mglGenTextures(n, t); }
+GLboolean gemgl_glIsTexture(GLuint t) { return mglIsTexture(t); }
 void gemgl_glTexParameteri(GLenum target, GLenum name, GLint v)
 {
   if(target == GL_TEXTURE_RECTANGLE) {
@@ -1234,10 +1118,10 @@ void gemgl_glTexParameteri(GLenum target, GLenum name, GLint v)
   }
   switch(name) {
   case GL_TEXTURE_WRAP_S: case GL_TEXTURE_WRAP_T:
-    glTexParameteri(target, name, v == GL_CLAMP || v == GL_CLAMP_TO_BORDER ? GL_CLAMP_TO_EDGE : v);
+    mglTexParameteri(target, name, v == GL_CLAMP || v == GL_CLAMP_TO_BORDER ? GL_CLAMP_TO_EDGE : v);
     break;
   case GL_TEXTURE_MIN_FILTER: case GL_TEXTURE_MAG_FILTER:
-    glTexParameteri(target, name, v);
+    mglTexParameteri(target, name, v);
     break;
   }
 }
@@ -1249,37 +1133,39 @@ void gemgl_glTexEnvi(GLenum target, GLenum name, GLint v)
   }
 }
 void gemgl_glTexEnvf(GLenum target, GLenum name, GLfloat v) { gemgl_glTexEnvi(target, name, v); }
-void gemgl_glTexImage2D(GLenum target, GLint level, GLint, GLsizei w, GLsizei h, GLint, GLenum format, GLenum type, const void *data)
+void gemgl_glTexImage2D(GLenum target, GLint level, GLint internal, GLsizei w, GLsizei h, GLint, GLenum format, GLenum type, const void *data)
 {
   Pixels p;
-  toES(p, w, h, format, type, data);
-  glTexImage2D(target, level, internalFormat(p), w, h, 0, p.format, p.type, p.data);
+  if(target == GL_TEXTURE_2D && !level && convert(p, w, h, format, type, data)) { // other levels: see glGenerateMipmap
+    const bool half = internal >= GL_RGBA32F_ARB && internal <= GL_LUMINANCE_ALPHA16F_ARB;
+    if(half && !p.half) { // a float render target, described with byte pixels
+      p.half = !data;
+    }
+    mtlTexImage(w, h, p.half, p.alpha, p.data());
+  }
 }
 void gemgl_glTexSubImage2D(GLenum target, GLint level, GLint x, GLint y, GLsizei w, GLsizei h, GLenum format, GLenum type, const void *data)
 {
   Pixels p;
-  toES(p, w, h, format, type, data);
-  glTexSubImage2D(target, level, x, y, w, h, p.format, p.type, p.data);
+  if(target == GL_TEXTURE_2D && !level && convert(p, w, h, format, type, data)) {
+    mtlTexSubImage(x, y, w, h, p.half, p.data());
+  }
 }
 void gemgl_glCopyTexImage2D(GLenum t, GLint l, GLenum, GLint x, GLint y, GLsizei w, GLsizei h, GLint)
 {
-  glCopyTexImage2D(t, l, GL_RGB, x, y, w, h, 0); // RGB works whether or not the view has alpha
+  mglCopyTexImage2D(t, l, GL_RGB, x, y, w, h, 0);
 }
 void gemgl_glCopyTexSubImage2D(GLenum t, GLint l, GLint xo, GLint yo, GLint x, GLint y, GLsizei w, GLsizei h)
 {
-  glCopyTexSubImage2D(t, l, xo, yo, x, y, w, h);
+  mglCopyTexSubImage2D(t, l, xo, yo, x, y, w, h);
 }
 void gemgl_glPixelStorei(GLenum name, GLint v)
 {
   switch(name) {
   case GL_UNPACK_ROW_LENGTH: G->unpackRow = v; break;
-  case GL_UNPACK_ALIGNMENT:  G->unpackAlign = v; break;
-  case GL_PACK_ALIGNMENT:    G->packAlign = v; break;
-  case GL_UNPACK_SKIP_ROWS: case GL_UNPACK_SKIP_PIXELS:
-  case GL_PACK_ROW_LENGTH: case GL_PACK_SKIP_ROWS: case GL_PACK_SKIP_PIXELS: break;
-  default: return; // GL_UNPACK_CLIENT_STORAGE_APPLE & co
+  case GL_UNPACK_ALIGNMENT:  G->unpackAlign = v > 0 ? v : 4; break;
+  case GL_PACK_ALIGNMENT:    G->packAlign = v > 0 ? v : 4; break;
   }
-  glPixelStorei(name, v);
 }
 void gemgl_glPixelStoref(GLenum name, GLfloat v) { gemgl_glPixelStorei(name, v); }
 
@@ -1289,7 +1175,7 @@ void gemgl_glReadPixels(GLint x, GLint y, GLsizei w, GLsizei h, GLenum format, G
     return;
   }
   std::vector<uint8_t> rgba(size_t(w) * h * 4);
-  glReadPixels(x, y, w, h, GL_RGBA, GL_UNSIGNED_BYTE, rgba.data());
+  mglReadPixels(x, y, w, h, GL_RGBA, GL_UNSIGNED_BYTE, rgba.data());
   const int n = components(format);
   const size_t item = type == GL_FLOAT ? 4 : 1;
   const size_t row = (w * n * item + G->packAlign - 1) / G->packAlign * G->packAlign;
@@ -1331,75 +1217,54 @@ void gemgl_glBitmap(GLsizei w, GLsizei h, GLfloat xo, GLfloat yo, GLfloat xmove,
   G->raster.x += xmove;
   G->raster.y += ymove;
 }
+static void unit0(const std::function<void()> &f) // run f with texture unit 0 selected, and put its texture back
+{
+  GLint bound, unit;
+  mglGetIntegerv(GL_ACTIVE_TEXTURE, &unit);
+  mglActiveTexture(GL_TEXTURE0);
+  mglGetIntegerv(GL_TEXTURE_BINDING_2D, &bound);
+  f();
+  mglBindTexture(GL_TEXTURE_2D, bound);
+  mglActiveTexture(unit);
+}
 void gemgl_drawAtRaster(const void *rgba, GLsizei w, GLsizei h, GLfloat dx, GLfloat dy, bool tint)
 {
   if(!G->rasterValid) {
     return;
   }
-  GLint bound, unit, row;
-  glGetIntegerv(GL_ACTIVE_TEXTURE, &unit);
-  glActiveTexture(GL_TEXTURE0);
-  glGetIntegerv(GL_TEXTURE_BINDING_2D, &bound);
-  glGetIntegerv(GL_UNPACK_ROW_LENGTH, &row);
-  glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
-  GLuint t = tempTexture();
-  glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
-  glPixelStorei(GL_UNPACK_ROW_LENGTH, row);
-  GLboolean blend = glIsEnabled(GL_BLEND);
-  if(tint && !blend) {
-    glEnable(GL_BLEND);
-    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
-  }
-  blit(t, G->raster.x + dx, G->raster.y + dy, w * (tint ? 1 : G->zoomX), h * (tint ? 1 : G->zoomY), G->raster.z, 1, 1,
-       tint ? G->rasterColor : GLKVector4Make(1, 1, 1, 1));
-  if(tint && !blend) {
-    glDisable(GL_BLEND);
-  }
-  glDeleteTextures(1, &t);
-  glBindTexture(GL_TEXTURE_2D, bound);
-  glActiveTexture(unit);
+  unit0([&] {
+    GLuint t = tempTexture(w, h, rgba);
+    GLboolean blend = mglIsEnabled(GL_BLEND);
+    if(tint && !blend) {
+      mglEnable(GL_BLEND);
+      mglBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+    }
+    blit(G->raster.x + dx, G->raster.y + dy, w * (tint ? 1 : G->zoomX), h * (tint ? 1 : G->zoomY), G->raster.z,
+         tint ? G->rasterColor : Vec4Make(1, 1, 1, 1));
+    if(tint && !blend) {
+      mglDisable(GL_BLEND);
+    }
+    mglDeleteTextures(1, &t);
+  });
 }
 void gemgl_glDrawPixels(GLsizei w, GLsizei h, GLenum format, GLenum type, const void *data)
 {
-  if(!data || w <= 0 || h <= 0) {
-    return;
-  }
   Pixels p;
-  toES(p, w, h, format, type, data);
-  if(p.type != GL_UNSIGNED_BYTE) {
-    return;
+  if(data && w > 0 && h > 0 && convert(p, w, h, format, type, data) && !p.half) {
+    gemgl_drawAtRaster(p.data(), w, h, 0, 0, false);
   }
-  const int n = components(p.format);
-  if(n == 4) {
-    gemgl_drawAtRaster(p.data, w, h, 0, 0, false);
-    return;
-  }
-  const size_t row = ((G->unpackRow ? G->unpackRow : w) * n + G->unpackAlign - 1) / G->unpackAlign * G->unpackAlign;
-  std::vector<uint8_t> rgba(size_t(w) * h * 4);
-  for(GLsizei y = 0; y < h; y++) {
-    const uint8_t *s = static_cast<const uint8_t *>(p.data) + y * row;
-    uint8_t *d = &rgba[size_t(y) * w * 4];
-    for(GLsizei x = 0; x < w; x++, s += n, d += 4) {
-      d[0] = s[0], d[1] = s[n >= 3 ? 1 : 0], d[2] = s[n >= 3 ? 2 : 0], d[3] = n == 2 ? s[1] : 255;
-    }
-  }
-  gemgl_drawAtRaster(rgba.data(), w, h, 0, 0, false);
 }
 void gemgl_glCopyPixels(GLint x, GLint y, GLsizei w, GLsizei h, GLenum type)
 {
   if(type != GL_COLOR || w <= 0 || h <= 0 || !G->rasterValid) {
     return;
   }
-  GLint bound, unit;
-  glGetIntegerv(GL_ACTIVE_TEXTURE, &unit);
-  glActiveTexture(GL_TEXTURE0);
-  glGetIntegerv(GL_TEXTURE_BINDING_2D, &bound);
-  GLuint t = tempTexture();
-  glCopyTexImage2D(GL_TEXTURE_2D, 0, GL_RGB, x, y, w, h, 0);
-  blit(t, G->raster.x, G->raster.y, w * G->zoomX, h * G->zoomY, G->raster.z, 1, 1, GLKVector4Make(1, 1, 1, 1));
-  glDeleteTextures(1, &t);
-  glBindTexture(GL_TEXTURE_2D, bound);
-  glActiveTexture(unit);
+  unit0([&] {
+    GLuint t = tempTexture(w, h, nullptr);
+    mglCopyTexImage2D(GL_TEXTURE_2D, 0, GL_RGB, x, y, w, h, 0);
+    blit(G->raster.x, G->raster.y, w * G->zoomX, h * G->zoomY, G->raster.z, Vec4Make(1, 1, 1, 1));
+    mglDeleteTextures(1, &t);
+  });
 }
 
 /* --- display lists --- */
@@ -1473,7 +1338,7 @@ void gemgl_glMapGrid2f(GLint un, GLfloat u1, GLfloat u2, GLint vn, GLfloat v1, G
 }
 void gemgl_glEvalCoord1f(GLfloat u)
 {
-  GLKVector4 tex = G->cur.tex[0];
+  Vec4 tex = G->cur.tex[0];
   if(const Map *t = activeMap(G->maps1, GL_MAP1_TEXTURE_COORD_2)) {
     G->cur.tex[0] = evalMap(*t, u, 0);
   }
@@ -1492,13 +1357,13 @@ void gemgl_glEvalCoord2f(GLfloat u, GLfloat v)
     if(G->autoNormal) {
       const float du = (m->u2 - m->u1) * 1e-2f, dv = (m->v2 - m->v1) * 1e-2f;
       auto at = [&](float a, float b) { 
-        GLKVector4 p = evalMap(*m, a, b);
-        return GLKVector3Make(p.x, p.y, p.z);
+        Vec4 p = evalMap(*m, a, b);
+        return Vec3Make(p.x, p.y, p.z);
       };
-      GLKVector3 n = GLKVector3CrossProduct(GLKVector3Subtract(at(u + du, v), at(u - du, v)),
-                                            GLKVector3Subtract(at(u, v + dv), at(u, v - dv)));
-      if(GLKVector3Length(n) > 1e-12f) {
-        G->cur.normal = GLKVector3Normalize(n);
+      Vec3 n = Vec3CrossProduct(Vec3Subtract(at(u + du, v), at(u - du, v)),
+                                            Vec3Subtract(at(u, v + dv), at(u, v - dv)));
+      if(Vec3Length(n) > 1e-12f) {
+        G->cur.normal = Vec3Normalize(n);
       }
     }
     emit(evalMap(*m, u, v));
@@ -1564,7 +1429,7 @@ void gemgl_glGetFloatv(GLenum name, GLfloat *v)
   case GL_CURRENT_COLOR:     memcpy(v, G->cur.color.v, 16); break;
   case GL_CURRENT_RASTER_POSITION: memcpy(v, G->raster.v, 16); break;
   case GL_POINT_SIZE:        *v = G->pointSize; break;
-  default:                   glGetFloatv(name, v);
+  default:                   mglGetFloatv(name, v);
   }
 }
 void gemgl_glGetIntegerv(GLenum name, GLint *v)
@@ -1580,8 +1445,7 @@ void gemgl_glGetIntegerv(GLenum name, GLint *v)
   case GL_MAX_LIGHTS:               *v = LIGHTS; break;
   case GL_MAX_TEXTURE_UNITS: case GL_MAX_TEXTURE_COORDS: *v = UNITS; break;
   case GL_POLYGON_MODE:             v[0] = v[1] = G->polygonMode; break;
-  case GL_CURRENT_PROGRAM:          *v = G->program; break;
-  default:                          glGetIntegerv(name, v);
+  default:                          mglGetIntegerv(name, v);
   }
 }
 void gemgl_glGetBooleanv(GLenum name, GLboolean *v)
@@ -1589,97 +1453,53 @@ void gemgl_glGetBooleanv(GLenum name, GLboolean *v)
   if(name == GL_STEREO || name == GL_DOUBLEBUFFER) {
     *v = name == GL_DOUBLEBUFFER;
   } else {
-    glGetBooleanv(name, v);
+    mglGetBooleanv(name, v);
   }
 }
-const GLubyte *gemgl_glGetString(GLenum name) { return glGetString(name); }
+const GLubyte *gemgl_glGetString(GLenum name) { return mglGetString(name); }
 GLenum gemgl_glGetError(void)
 {
   GLenum e = G->error;
   G->error = GL_NO_ERROR;
-  return e ? e : glGetError();
+  return e ? e : mglGetError();
 }
 
 /* --- one-to-one --- */
-void gemgl_glClear(GLbitfield m) { glClear(m & (GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT)); }
-void gemgl_glClearColor(GLfloat r, GLfloat g, GLfloat b, GLfloat a) { glClearColor(r, g, b, a); }
-void gemgl_glClearDepth(GLdouble d) { glClearDepthf(d); }
-void gemgl_glClearStencil(GLint s) { glClearStencil(s); }
-void gemgl_glViewport(GLint x, GLint y, GLsizei w, GLsizei h) { glViewport(x, y, w, h); }
-void gemgl_glScissor(GLint x, GLint y, GLsizei w, GLsizei h) { glScissor(x, y, w, h); }
+void gemgl_glClear(GLbitfield m) { mglClear(m & (GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT)); }
+void gemgl_glClearColor(GLfloat r, GLfloat g, GLfloat b, GLfloat a) { mglClearColor(r, g, b, a); }
+void gemgl_glClearDepth(GLdouble d) { mglClearDepthf(d); }
+void gemgl_glClearStencil(GLint s) { mglClearStencil(s); }
+void gemgl_glViewport(GLint x, GLint y, GLsizei w, GLsizei h) { mglViewport(x, y, w, h); }
+void gemgl_glScissor(GLint x, GLint y, GLsizei w, GLsizei h) { mglScissor(x, y, w, h); }
 void gemgl_glBlendFunc(GLenum s, GLenum d)
 {
   if(record([=] { gemgl_glBlendFunc(s, d); })) {
     return;
   }
-  glBlendFunc(s, d);
+  mglBlendFunc(s, d);
 }
-void gemgl_glColorMask(GLboolean r, GLboolean g, GLboolean b, GLboolean a) { glColorMask(r, g, b, a); }
-void gemgl_glDepthMask(GLboolean f) { glDepthMask(f); }
-void gemgl_glDepthFunc(GLenum f) { glDepthFunc(f); }
-void gemgl_glDepthRange(GLdouble n, GLdouble f) { glDepthRangef(n, f); }
-void gemgl_glCullFace(GLenum f) { glCullFace(f); }
-void gemgl_glFrontFace(GLenum f) { glFrontFace(f); }
+void gemgl_glColorMask(GLboolean r, GLboolean g, GLboolean b, GLboolean a) { mglColorMask(r, g, b, a); }
+void gemgl_glDepthMask(GLboolean f) { mglDepthMask(f); }
+void gemgl_glDepthFunc(GLenum f) { mglDepthFunc(f); }
+void gemgl_glDepthRange(GLdouble n, GLdouble f) { mglDepthRangef(n, f); }
+void gemgl_glCullFace(GLenum f) { mglCullFace(f); }
+void gemgl_glFrontFace(GLenum f) { mglFrontFace(f); }
 void gemgl_glLineWidth(GLfloat w)
 {
   if(w > 0 && !record([=] { gemgl_glLineWidth(w); })) {
-    glLineWidth(w);
+    mglLineWidth(w);
   }
 }
-void gemgl_glPointSize(GLfloat s) { G->pointSize = s; } // seen by GLSL programs only: GLKBaseEffect draws 1px points
+void gemgl_glPointSize(GLfloat s) { G->pointSize = s; }
 void gemgl_glPolygonMode(GLenum, GLenum mode) { G->polygonMode = mode; }
-void gemgl_glPolygonOffset(GLfloat f, GLfloat u) { glPolygonOffset(f, u); }
-void gemgl_glStencilFunc(GLenum f, GLint r, GLuint m) { glStencilFunc(f, r, m); }
-void gemgl_glStencilOp(GLenum a, GLenum b, GLenum c) { glStencilOp(a, b, c); }
-void gemgl_glStencilMask(GLuint m) { glStencilMask(m); }
-void gemgl_glHint(GLenum target, GLenum mode)
-{
-  if(target == GL_GENERATE_MIPMAP_HINT || target == GL_FRAGMENT_SHADER_DERIVATIVE_HINT) {
-    glHint(target, mode);
-  }
-}
-void gemgl_glFlush(void) { glFlush(); }
-void gemgl_glFinish(void) { glFinish(); }
-void gemgl_glDrawBuffer(GLenum) {} // the GLKView has exactly one buffer to draw to
+void gemgl_glPolygonOffset(GLfloat f, GLfloat u) { mglPolygonOffset(f, u); }
+void gemgl_glStencilFunc(GLenum f, GLint r, GLuint m) { mglStencilFunc(f, r, m); }
+void gemgl_glStencilOp(GLenum a, GLenum b, GLenum c) { mglStencilOp(a, b, c); }
+void gemgl_glStencilMask(GLuint m) { mglStencilMask(m); }
+void gemgl_glAlphaFunc(GLenum f, GLclampf ref) { G->alphaFunc = f, G->alphaRef = ref; }
+void gemgl_glHint(GLenum, GLenum) {}
+void gemgl_glFlush(void) { mglFlush(); }
+void gemgl_glFinish(void) { mglFinish(); }
+void gemgl_glDrawBuffer(GLenum) {} // there is exactly one buffer to draw to
 void gemgl_glReadBuffer(GLenum) {}
-
-/* --- framebuffers and programs --- */
-void gemglx_BindFramebuffer(GLenum target, GLuint fbo)
-{
-  glBindFramebuffer(target, fbo ? fbo : G->defaultFBO); // on iOS the screen is not framebuffer 0
-}
-void gemglx_FramebufferTexture2D(GLenum t, GLenum a, GLenum tt, GLuint tex, GLint level)
-{
-  glFramebufferTexture2D(t, a, tt, tex, level);
-}
-void gemglx_ShaderSource(GLuint shader, GLsizei n, const GLchar *const *str, const GLint *len)
-{
-  std::string s;
-  for(GLsizei i = 0; i < n; i++) {
-    s += len && len[i] >= 0 ? std::string(str[i], len[i]) : std::string(str[i]);
-  }
-  GLint type;
-  glGetShaderiv(shader, GL_SHADER_TYPE, &type);
-  s = translate(s, type == GL_VERTEX_SHADER);
-  const GLchar *p = s.c_str();
-  glShaderSource(shader, 1, &p, nullptr);
-}
-void gemglx_LinkProgram(GLuint p)
-{
-  glBindAttribLocation(p, GLKVertexAttribPosition, "gem_Vertex");
-  glBindAttribLocation(p, GLKVertexAttribNormal, "gem_Normal");
-  glBindAttribLocation(p, GLKVertexAttribColor, "gem_Color");
-  glBindAttribLocation(p, GLKVertexAttribTexCoord0, "gem_MultiTexCoord0");
-  glBindAttribLocation(p, GLKVertexAttribTexCoord1, "gem_MultiTexCoord1");
-  glLinkProgram(p);
-  G->programs[p] = {glGetUniformLocation(p, "gem_ModelViewProjectionMatrix"), glGetUniformLocation(p, "gem_ModelViewMatrix"),
-                    glGetUniformLocation(p, "gem_ProjectionMatrix"), glGetUniformLocation(p, "gem_NormalMatrix"),
-                    glGetUniformLocation(p, "gem_TextureMatrix"), glGetUniformLocation(p, "gem_PointSize")
-                   };
-}
-void gemglx_UseProgram(GLuint p)
-{
-  G->program = p;
-  glUseProgram(p);
-}
 } // extern "C"

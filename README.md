@@ -1,6 +1,6 @@
 # Gem + libpd on iOS
 
-Pure Data's Gem, drawing through GLKit, inside libpd. iOS 15+, arm64, device and simulator.
+Pure Data's Gem, drawing through Metal, inside libpd. iOS 15+, arm64, device and simulator.
 
     ./build.sh                  # both SDKs, unsigned
     open build/GemPd.xcodeproj  # to run on a phone: pick your team for the GemPd target, press Run
@@ -8,7 +8,7 @@ Pure Data's Gem, drawing through GLKit, inside libpd. iOS 15+, arm64, device and
 | | |
 |---|---|
 | `gem/` | upstream Gem 0.94 (commit 5a0003666); only `vertex_tabread.cpp` is edited (`error` -> `pd_error`) |
-| `backend/` | the iOS part: desktop OpenGL on top of `GLKBaseEffect`/ES 3, fonts through CoreText, `[gemglkwindow]` on a `GLKView` |
+| `backend/` | the iOS part: the OpenGL that Gem calls, written on Metal (`GemGL.mm` fixed function, `MetalGL.mm` textures/buffers/draws, `GLSL.mm` shaders), fonts through CoreText, `[gemmetalwindow]` on an `MTKView` |
 | `app/` | the demo host. `-patch name.pd` opens another patch from the bundle or Documents; `test.pd` is the self-check |
 | `../libpd` | libpd, used where it is (`-DLIBPD=/path` for another checkout) |
 
@@ -19,17 +19,18 @@ the two files in `build/generated/pd` and `vera.ttf`. Then, once libpd is initia
 
     [PdBase addToSearchPath:NSBundle.mainBundle.resourcePath];
     Gem_setup();
-    gemglk_setHostView(view);   // [gemwin] fills this view
+    gemmetal_setHostView(view);   // [gemwin] fills this view
 
 Turning audio off also stops Gem: libpd's clock is the audio callback.
 
 ## Limits
 
-- No alpha test, clip planes or texture-coordinate generation. At most 3 lights and 2 texture units; texture
-  environments other than replace/decal act as modulate. Unsupported calls are reported once in the Pd console.
+- No clip planes or texture-coordinate generation, and 2 texture units (8 in shaders). Texture environments other than
+  replace/decal/add act as modulate. Unsupported calls are reported once in the Pd console.
+- GLSL shaders are translated to Metal when they load: vertex and fragment shaders up to about version 1.50, one of each
+  per program. No geometry shaders, cube maps, 1D/3D or shadow samplers. `texture2DRect` takes pixel coordinates, but
+  `[pix_texture]` always makes ordinary textures with coordinates from 0 to 1.
+- Vertices are copied to the GPU at every draw, also from `[gemvertexbuffer]`; very large models will be slow.
 - One window; its size is the host view's, not `dimen`'s. No keyboard events. Touches arrive as `[gemmouse]`.
-- Pd messages run without a GL context, so `[pix_snap]`'s `snap` must be sent from the gem chain (see `test.pd`).
 - Not built: `pix_share_*`, `pix_vpaint`.
-- The simulator's software renderer drops some shapes that reach far past both sides of the screen. That is not Gem:
-  a plain ES triangle pair does it too.
-- Gem is GPL-2+, so an app that ships it has to be too. Apple has deprecated GLKit and OpenGL ES, but both still work.
+- Gem is GPL-2+, so an app that ships it has to be too.
