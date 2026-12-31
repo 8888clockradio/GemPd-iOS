@@ -19,7 +19,7 @@
 #X obj 420 195 text3d libpd + Gem;
 #X msg 520 170 8;
 #X obj 520 120 loadbang;
-#X text 20 270 drag a finger to play;
+#X text 20 270 left/right is the pitch \, touching is the volume;
 #X obj 20 295 gemmouse 660 660;
 #X obj 20 320 + 110;
 #X obj 20 345 osc~ 220;
@@ -30,6 +30,15 @@
 #X obj 120 395 line~;
 #X obj 160 45 metro 50;
 #X msg 160 75 1;
+#X obj 420 260 gemhead;
+#X obj 420 285 translateXYZ 0 -3 0;
+#X obj 420 335 text3d drag a finger to play;
+#X msg 520 310 4;
+#X text 200 320 the cube follows the finger and grows while it is down;
+#X obj 220 345 - 330;
+#X obj 220 370 * 0.003;
+#X obj 320 345 * 0.4;
+#X obj 320 370 + 1;
 #X connect 0 0 1 0;
 #X connect 1 0 2 0;
 #X connect 3 0 4 0;
@@ -58,3 +67,13 @@
 #X connect 29 0 30 0;
 #X connect 30 0 5 1;
 #X connect 30 0 5 2;
+#X connect 31 0 32 0;
+#X connect 32 0 33 0;
+#X connect 19 0 34 0;
+#X connect 34 0 33 1;
+#X connect 21 0 36 0;
+#X connect 36 0 37 0;
+#X connect 37 0 4 1;
+#X connect 21 2 38 0;
+#X connect 38 0 39 0;
+#X connect 39 0 7 1;

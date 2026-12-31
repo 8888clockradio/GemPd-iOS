@@ -171,20 +171,10 @@ int libpd_blocksize(void) {
 }
 
 int libpd_init_audio(int inChannels, int outChannels, int sampleRate) {
-  t_audiosettings as;
-  as.a_indevvec[0] = as.a_outdevvec[0] = DEFAULTAUDIODEV;
-  as.a_nindev = as.a_noutdev = as.a_nchindev = as.a_nchoutdev = 1;
-  as.a_chindevvec[0] = inChannels;
-  as.a_choutdevvec[0] = outChannels;
-  as.a_srate = sampleRate;
-  as.a_blocksize = DEFDACBLKSIZE;
-  as.a_callback = 0;
-  as.a_advance = -1;
-  as.a_api = API_DUMMY;
   sys_lock();
-  sys_set_audio_settings(&as);
   sched_set_using_audio(SCHED_AUDIO_CALLBACK);
-  sys_reopen_audio();
+  // not sys_reopen_audio(): since Pd 0.55 that only leaves a request for Pd's main loop, which libpd does not run
+  sys_setchsr(inChannels, outChannels, sampleRate);
   sys_unlock();
   return 0;
 }
