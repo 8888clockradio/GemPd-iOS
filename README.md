@@ -4,7 +4,7 @@ Pure Data's Gem, drawing through Metal, inside libpd. iOS 15+, arm64, device and
 
     open GemPd.xcodeproj   # press Run; for a phone, first pick your team for the GemPd target
 
-The project builds everything: Pd (from `../libpd`, see its `LIBPD` build setting), Gem, the backend, and the app with its
+The project builds everything: Pd (from `libpd/`), Gem, the backend, and the app with its
 patches, shaders and font. `./build.sh` does the same with CMake, unsigned, for both SDKs. The two list their files
 separately: add a new source file to the project, too (CMake finds those in the usual folders by itself).
 
@@ -13,7 +13,7 @@ separately: add a new source file to the project, too (CMake finds those in the 
 | `gem/` | upstream Gem 0.94 (commit 5a0003666); only `vertex_tabread.cpp` is edited (`error` -> `pd_error`) |
 | `backend/` | the iOS part: the OpenGL that Gem calls, written on Metal (`GemGL.mm` fixed function, `MetalGL.mm` textures/buffers/draws, `GLSL.mm` shaders), fonts through CoreText, `[gemmetalwindow]` on an `MTKView` |
 | `app/` | the demo host. `-patch name.pd` opens another patch from the bundle or Documents; `test.pd` is the self-check |
-| `../libpd` | libpd, used where it is (`-DLIBPD=/path` for another checkout) |
+| `libpd/` | a copy of the parts of `../libpd` that the build needs, local edits included; only its absolute `#include` paths were shortened |
 
 ## In another app
 

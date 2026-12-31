@@ -7,7 +7,7 @@ set(CMAKE_CXX_EXTENSIONS ON)
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_XCODE_GENERATE_SCHEME ON)
 
-set(LIBPD ${CMAKE_CURRENT_SOURCE_DIR}/../libpd CACHE PATH "libpd checkout")
+set(LIBPD ${CMAKE_CURRENT_SOURCE_DIR}/libpd CACHE PATH "libpd checkout")
 set(PD ${LIBPD}/pure-data)
 set(GEN ${CMAKE_CURRENT_BINARY_DIR}/generated)
 
