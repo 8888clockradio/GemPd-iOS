@@ -1239,7 +1239,8 @@ void gemgl_drawAtRaster(const void *rgba, GLsizei w, GLsizei h, GLfloat dx, GLfl
       mglEnable(GL_BLEND);
       mglBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
     }
-    blit(G->raster.x + dx, G->raster.y + dy, w * (tint ? 1 : G->zoomX), h * (tint ? 1 : G->zoomY), G->raster.z,
+    blit(roundf(G->raster.x + dx), roundf(G->raster.y + dy), // on whole pixels, or it would get blurred
+         w * (tint ? 1 : G->zoomX), h * (tint ? 1 : G->zoomY), G->raster.z,
          tint ? G->rasterColor : Vec4Make(1, 1, 1, 1));
     if(tint && !blend) {
       mglDisable(GL_BLEND);

@@ -3,6 +3,8 @@
 #include "FTFont.h"
 #include "Gem/GemGL.h"
 #include "GemGL.h"
+#include "GemMath.h"
+#include <algorithm>
 #include <cmath>
 #include <vector>
 
@@ -12,8 +14,9 @@ struct FTFont::Impl {
   // the last line rendered, as an alpha texture
   std::wstring text;
   GLuint texture = 0;
-  int w = 0, h = 0;
-  float x = 0, y = 0;
+  int w = 0, h = 0;     // in pixels, like
+  float x = 0, y = 0;   // the lower left corner
+  float scale = 1;      // pixels per font unit
   std::vector<uint8_t> rgba;
 
   CTLineRef line(const std::wstring &s) const
@@ -24,16 +27,40 @@ struct FTFont::Impl {
     return CTLineCreateWithAttributedString((CFAttributedStringRef)[[NSAttributedString alloc] initWithString:str ?: @"" attributes:attr]);
   }
 
-  bool rasterize(const std::wstring &s, bool antialias)
+  // Pixels that a font unit covers on the screen, where the text is about to be drawn
+  static float pixelsPerUnit(CGRect b)
   {
-    if(s == text && !rgba.empty()) {
-      return true;
+    Mat4 mv, proj;
+    GLint vp[4];
+    glGetFloatv(GL_MODELVIEW_MATRIX, mv.m);
+    glGetFloatv(GL_PROJECTION_MATRIX, proj.m);
+    glGetIntegerv(GL_VIEWPORT, vp);
+    const Mat4 m = Mat4Multiply(proj, mv);
+    const float x[4] = {float(CGRectGetMinX(b)), float(CGRectGetMaxX(b)), float(CGRectGetMaxX(b)), float(CGRectGetMinX(b))};
+    const float y[4] = {float(CGRectGetMinY(b)), float(CGRectGetMinY(b)), float(CGRectGetMaxY(b)), float(CGRectGetMaxY(b))};
+    CGPoint q[4];
+    for(int i = 0; i < 4; i++) {
+      Vec4 c = Mat4MultiplyVector4(m, Vec4Make(x[i], y[i], 0, 1));
+      if(c.w <= 0) {
+        return 1; // reaches behind the viewer
+      }
+      q[i] = CGPointMake(c.x / c.w * vp[2] / 2, c.y / c.w * vp[3] / 2);
     }
-    text = s;
-    rgba.clear();
-    if(texture) {
-      glDeleteTextures(1, &texture);
-      texture = 0;
+    float best = 0;
+    for(int i = 0; i < 4; i++) {
+      const int j = (i + 1) % 4;
+      const float len = hypotf(x[j] - x[i], y[j] - y[i]);
+      best = len > 0 ? std::max(best, float(hypot(q[j].x - q[i].x, q[j].y - q[i].y)) / len) : best;
+    }
+    return best;
+  }
+
+  // onScreen: for a quad in space, as opposed to one pixel per unit
+  bool rasterize(const std::wstring &s, bool antialias, bool onScreen)
+  {
+    const bool same = s == text && !rgba.empty();
+    if(same && !onScreen) {
+      return true;
     }
     CTLineRef l = line(s);
     CGRect b = CTLineGetBoundsWithOptions(l, kCTLineBoundsUseGlyphPathBounds);
@@ -41,16 +68,35 @@ struct FTFont::Impl {
       CFRelease(l);
       return false;
     }
-    x = floor(b.origin.x) - 1, y = floor(b.origin.y) - 1;
-    w = int(ceil(CGRectGetMaxX(b)) + 1 - x), h = int(ceil(CGRectGetMaxY(b)) + 1 - y);
-    if(w > 4096 || h > 4096) { // the smallest GL_MAX_TEXTURE_SIZE of any ES3 device
+    float want = 1;
+    if(onScreen) {
+      // in steps, so that moving text is not redrawn at every frame; when it gets smaller, mipmaps do
+      want = powf(2, ceilf(log2f(std::max(pixelsPerUnit(b), .01f)) * 2) / 2);
+      want = std::min(want, float(4000 / std::max(b.size.width, b.size.height)));
+      if(same && want <= scale) {
+        CFRelease(l);
+        return true;
+      }
+    }
+    text = s;
+    scale = want;
+    if(texture) {
+      glDeleteTextures(1, &texture);
+      texture = 0;
+    }
+    x = floor(b.origin.x * scale) - 1, y = floor(b.origin.y * scale) - 1;
+    w = int(ceil(CGRectGetMaxX(b) * scale) + 1 - x), h = int(ceil(CGRectGetMaxY(b) * scale) + 1 - y);
+    if(w > 4096 || h > 4096) {
+      rgba.clear();
       CFRelease(l);
       return false;
     }
     std::vector<uint8_t> a(size_t(w) * h);
     CGContextRef c = CGBitmapContextCreate(a.data(), w, h, 8, w, nullptr, (CGBitmapInfo)kCGImageAlphaOnly);
     CGContextSetShouldAntialias(c, antialias);
-    CGContextSetTextPosition(c, -x, -y);
+    CGContextTranslateCTM(c, -x, -y);
+    CGContextScaleCTM(c, scale, scale);
+    CGContextSetTextPosition(c, 0, 0);
     CTLineDraw(l, c);
     CGContextRelease(c);
     CFRelease(l);
@@ -69,21 +115,23 @@ struct FTFont::Impl {
     if(!texture) {
       glGenTextures(1, &texture);
       glBindTexture(GL_TEXTURE_2D, texture);
-      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_NEAREST);
       glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
       glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
       glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
       glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, rgba.data());
+      glGenerateMipmap(GL_TEXTURE_2D);
     }
     glEnable(GL_TEXTURE_2D);
     glBindTexture(GL_TEXTURE_2D, texture);
     glTexEnvf(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE);
     glNormal3f(0, 0, nz);
+    const float x0 = x / scale, y0 = y / scale, x1 = (x + w) / scale, y1 = (y + h) / scale;
     glBegin(GL_QUADS);
-    glTexCoord2f(0, 0), glVertex3f(x, y, z);
-    glTexCoord2f(1, 0), glVertex3f(x + w, y, z);
-    glTexCoord2f(1, 1), glVertex3f(x + w, y + h, z);
-    glTexCoord2f(0, 1), glVertex3f(x, y + h, z);
+    glTexCoord2f(0, 0), glVertex3f(x0, y0, z);
+    glTexCoord2f(1, 0), glVertex3f(x1, y0, z);
+    glTexCoord2f(1, 1), glVertex3f(x1, y1, z);
+    glTexCoord2f(0, 1), glVertex3f(x0, y1, z);
     glEnd();
     glPopAttrib();
   }
@@ -204,7 +252,7 @@ void FTFont::Render(const wchar_t *s)
     }
     return;
   }
-  if(!m->rasterize(s, m_style != ALIASED)) {
+  if(!m->rasterize(s, m_style != ALIASED, m_style == FILLED || m_style == EXTRUDED)) {
     return;
   }
   switch(m_style) {
