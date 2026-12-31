@@ -384,6 +384,7 @@
 		7CBC56C2DA4F7C92672D50AA /* GEMglPopMatrix.cpp in Sources */ = {isa = PBXBuildFile; fileRef = A0C291E6638E3838E56B6DB9 /* GEMglPopMatrix.cpp */; };
 		7CC89D789CAE5DDEDA9B8F8A /* GEMglMultiTexCoord2fARB.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 4A3EB6ECCDF260DE4FD5D82E /* GEMglMultiTexCoord2fARB.cpp */; };
 		7CF34BAB638C9A3D0772EBFD /* g_numbox.c in Sources */ = {isa = PBXBuildFile; fileRef = 9AE8A83DFE0DDA152D3F02EE /* g_numbox.c */; };
+		7D5962E67760974FAD79DEA2 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = C7F5410BD336359C841AB19B /* Assets.xcassets */; };
 		7D6E176454F10A89E8E00999 /* GEMglTexCoord1iv.cpp in Sources */ = {isa = PBXBuildFile; fileRef = BC0A8FD5885934CD2E5457EF /* GEMglTexCoord1iv.cpp */; };
 		7DA5AEF5B7F5D44EFD0E3AE3 /* test.pd in Resources */ = {isa = PBXBuildFile; fileRef = 7E149F2C56E9F231FFF9CA5E /* test.pd */; };
 		7DF89DACC0268B326215DAA5 /* GEMglTexEnvf.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 285247C52B857B8486602C99 /* GEMglTexEnvf.cpp */; };
@@ -1687,6 +1688,7 @@
 		9C029637E1BEEDCD23C30800 /* GEMglScissor.h */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.c.h; path = GEMglScissor.h; sourceTree = "<group>"; };
 		9C1FC701502C98831AD6E529 /* GEMglEvalCoord1fv.cpp */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.cpp.cpp; path = GEMglEvalCoord1fv.cpp; sourceTree = "<group>"; };
 		9C8651213C667D58FAFA2B30 /* d_soundfile_next.c */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.c.c; path = d_soundfile_next.c; sourceTree = "<group>"; };
+		9C975354D63F70EB9EC9F916 /* Info.plist */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
 		9CD1FFCABE22BE583212BB74 /* GEMglTexImage2D.cpp */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.cpp.cpp; path = GEMglTexImage2D.cpp; sourceTree = "<group>"; };
 		9CF94EF8CF44558D1B89A5C8 /* s_main.c */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.c.c; path = s_main.c; sourceTree = "<group>"; };
 		9CFD64A2F26E92B43A92F481 /* gemargs-test.pd */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = text; path = "gemargs-test.pd"; sourceTree = "<group>"; };
@@ -1941,6 +1943,7 @@
 		C73FE5470D90792F7CA3F6D9 /* pix_tIIR.h */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.c.h; path = pix_tIIR.h; sourceTree = "<group>"; };
 		C776DD898E5DC35AAD96E71E /* textoutline.cpp */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.cpp.cpp; path = textoutline.cpp; sourceTree = "<group>"; };
 		C7B3D8BDD2F2626C17789B8F /* GEMglLightf.h */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.c.h; path = GEMglLightf.h; sourceTree = "<group>"; };
+		C7F5410BD336359C841AB19B /* Assets.xcassets */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		C801BDD7B29E1B76C57E4FAF /* GEMglRasterPos4s.cpp */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.cpp.cpp; path = GEMglRasterPos4s.cpp; sourceTree = "<group>"; };
 		C80F8060D815FDDD784CE360 /* pix_convert.h */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.c.h; path = pix_convert.h; sourceTree = "<group>"; };
 		C8202DE0286FF9815B3FDF8C /* GEMglClearStencil.h */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.c.h; path = GEMglClearStencil.h; sourceTree = "<group>"; };
@@ -3827,6 +3830,8 @@
 				F02EA73F8150A3F1418758E1 /* test.frag */,
 				7E149F2C56E9F231FFF9CA5E /* test.pd */,
 				D371F8AE0B67BCEC935DFF01 /* test.vert */,
+				C7F5410BD336359C841AB19B /* Assets.xcassets */,
+				9C975354D63F70EB9EC9F916 /* Info.plist */,
 			);
 			path = app;
 			sourceTree = "<group>";
@@ -4286,6 +4291,7 @@
 				40B024928AE2F0CFC93CD1B1 /* yuv2rgb-help.pd in Resources */,
 				EB3F8A92C4EE91CB274024CB /* yuv2rgb.pd in Resources */,
 				6ACC383B44E432459BE16BD3 /* vera.ttf in Resources */,
+				7D5962E67760974FAD79DEA2 /* Assets.xcassets in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -5176,6 +5182,7 @@
 		5CDCE8C2FEA68279D08B3EA9 /* Debug */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CLANG_ENABLE_OBJC_ARC = YES;
 				CLANG_ENABLE_OBJC_WEAK = NO;
 				CODE_SIGN_STYLE = Automatic;
@@ -5397,6 +5404,7 @@
 		EB2A02B7ACACD27B55ACE967 /* Release */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CLANG_ENABLE_OBJC_ARC = YES;
 				CLANG_ENABLE_OBJC_WEAK = NO;
 				CODE_SIGN_STYLE = Automatic;

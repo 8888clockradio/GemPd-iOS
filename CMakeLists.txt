@@ -64,12 +64,16 @@ set_source_files_properties(gem/plugins/imageIO/imageIO.mm PROPERTIES
 
 # ---- demo app
 file(GLOB PATCHES app/*.pd app/*.vert app/*.frag gem/abstractions/*.pd)
-list(APPEND PATCHES ${GEN}/pd/Gem-meta.pd ${GEN}/pd/gemdefaultwindow.pd ${CMAKE_CURRENT_SOURCE_DIR}/gem/examples/data/vera.ttf)
+list(APPEND PATCHES ${GEN}/pd/Gem-meta.pd ${GEN}/pd/gemdefaultwindow.pd ${CMAKE_CURRENT_SOURCE_DIR}/gem/examples/data/vera.ttf
+  ${CMAKE_CURRENT_SOURCE_DIR}/app/Assets.xcassets)
 add_executable(GemPd app/main.m ${PATCHES})
 set_source_files_properties(${PATCHES} PROPERTIES MACOSX_PACKAGE_LOCATION Resources)
 set_target_properties(GemPd PROPERTIES MACOSX_BUNDLE ON
   MACOSX_BUNDLE_INFO_PLIST ${CMAKE_CURRENT_SOURCE_DIR}/app/Info.plist
   XCODE_ATTRIBUTE_PRODUCT_BUNDLE_IDENTIFIER org.puredata.gempd
+  XCODE_ATTRIBUTE_ASSETCATALOG_COMPILER_APPICON_NAME AppIcon
+  XCODE_ATTRIBUTE_MARKETING_VERSION 1.0
+  XCODE_ATTRIBUTE_CURRENT_PROJECT_VERSION 1
   XCODE_ATTRIBUTE_TARGETED_DEVICE_FAMILY "1,2"
   XCODE_ATTRIBUTE_CODE_SIGN_STYLE Automatic)
 target_compile_options(GemPd PRIVATE -fobjc-arc)
