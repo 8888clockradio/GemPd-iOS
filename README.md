@@ -2,8 +2,11 @@
 
 Pure Data's Gem, drawing through Metal, inside libpd. iOS 15+, arm64, device and simulator.
 
-    ./build.sh                  # both SDKs, unsigned
-    open build/GemPd.xcodeproj  # to run on a phone: pick your team for the GemPd target, press Run
+    open GemPd.xcodeproj   # press Run; for a phone, first pick your team for the GemPd target
+
+The project builds everything: Pd (from `../libpd`, see its `LIBPD` build setting), Gem, the backend, and the app with its
+patches, shaders and font. `./build.sh` does the same with CMake, unsigned, for both SDKs. The two list their files
+separately: add a new source file to the project, too (CMake finds those in the usual folders by itself).
 
 | | |
 |---|---|
@@ -15,7 +18,7 @@ Pure Data's Gem, drawing through Metal, inside libpd. iOS 15+, arm64, device and
 ## In another app
 
 Link `pd` and `gem`, the latter with `-force_load` (Gem's objects register themselves), and bundle `gem/abstractions`,
-the two files in `build/generated/pd` and `vera.ttf`. Then, once libpd is initialised:
+`vera.ttf`, and the two patches that the "Generate patches" build phase makes (also in the built app). Then, once libpd is initialised:
 
     [PdBase addToSearchPath:NSBundle.mainBundle.resourcePath];
     Gem_setup();
